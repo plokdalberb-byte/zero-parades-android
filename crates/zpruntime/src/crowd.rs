@@ -359,9 +359,19 @@ impl Crowd {
                 let mut probed = 0usize;
                 let mut keep = vec![true; len];
                 let mut next_cursor = start_idx;
+                let prior_bg = world.adaptive.bg_work_us() as u128;
+                let pass_cap = if world.adaptive.target_frame_us() <= 26_000 {
+                    2500u128
+                } else {
+                    URGENT_BUDGET
+                };
                 for step in 0..len {
                     let elapsed = start.elapsed().as_micros();
-                    if done >= 3 || probed >= MAX_PROBES || elapsed >= URGENT_BUDGET {
+                    if done >= 3
+                        || probed >= MAX_PROBES
+                        || elapsed >= pass_cap
+                        || (done > 0 && prior_bg + elapsed >= pass_cap)
+                    {
                         break;
                     }
                     let idx = (start_idx + step) % len;
@@ -401,8 +411,11 @@ impl Crowd {
             }
         }
         *self.queue.lock() = q;
-        self.cost
-            .fetch_add(start.elapsed().as_micros() as u64, Relaxed);
+        let spent = start.elapsed().as_micros() as u64;
+        self.cost.fetch_add(spent, Relaxed);
+        if normal {
+            world.adaptive.add_bg_work_us(spent);
+        }
     }
 }
 #[test]

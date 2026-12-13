@@ -2,20 +2,22 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::entity::EntityRef;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
-    types, AbiParam, AtomicRmwOp, ConstantData, Endianness, InstBuilder, MemFlags, Signature,
-    Type, Value,
+    types, AbiParam, AtomicRmwOp, ConstantData, Endianness, ExtFuncData, ExternalName, FuncRef,
+    InstBuilder, MemFlags, SigRef, Signature, Type, UserExternalName, Value,
 };
 use cranelift_codegen::isa::{self, CallConv, TargetIsa};
+use cranelift_codegen::FinalizedRelocTarget;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use iced_x86::{
     ConditionCode, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register,
 };
-use target_lexicon::Triple;
+use target_lexicon::{Architecture, Triple};
 use thiserror::Error;
 
 use crate::context::{
@@ -54,6 +56,9 @@ pub struct CompiledFunction {
     pub instruction_count: usize,
     pub inlined_calls: usize,
     pub unsupported_opcodes: Vec<Mnemonic>,
+    /// Intra-module AArch64 direct `BL` relocations `(code_offset_in_func, target_guest_va)`
+    /// produced when `compile_function_with_opts` enables direct linking.
+    pub direct_relocs: Vec<(u32, u64)>,
 }
 
 const MAX_INLINE_LEAF_INSNS: usize = 12;
@@ -364,7 +369,7 @@ impl Translator {
         guest_va: u64,
         bytes: &[u8],
     ) -> Result<CompiledFunction, LowerError> {
-        self.compile_function_with_inliner(guest_va, bytes, |_| None)
+        self.compile_function_with_opts(guest_va, bytes, |_| None, |_| false, false)
     }
 
     /// Like `compile_function`, additionally inlining short pure straight-line leaf callees
@@ -373,10 +378,28 @@ impl Translator {
         &self,
         guest_va: u64,
         bytes: &[u8],
-        mut resolve_callee: F,
+        resolve_callee: F,
     ) -> Result<CompiledFunction, LowerError>
     where
         F: FnMut(u64) -> Option<Cow<'a, [u8]>>,
+    {
+        self.compile_function_with_opts(guest_va, bytes, resolve_callee, |_| false, true)
+    }
+
+    /// Full AOT/JIT compilation entry point with optional leaf inlining, intra-module direct
+    /// AArch64 `BL` call linking (returning patch offsets in `CompiledFunction::direct_relocs`),
+    /// and Cranelift cold-block splitting for rare error/tail/miss paths.
+    pub fn compile_function_with_opts<'a, F, D>(
+        &self,
+        guest_va: u64,
+        bytes: &[u8],
+        mut resolve_callee: F,
+        mut can_direct_call: D,
+        split_cold_blocks: bool,
+    ) -> Result<CompiledFunction, LowerError>
+    where
+        F: FnMut(u64) -> Option<Cow<'a, [u8]>>,
+        D: FnMut(u64) -> bool,
     {
         if bytes.is_empty() {
             return Err(LowerError::EmptyFunction(guest_va));
@@ -485,6 +508,8 @@ impl Translator {
 
         let mut fb_ctx = FunctionBuilderContext::new();
         let mut unsupported_opcodes: Vec<Mnemonic> = Vec::new();
+        let mut direct_callee_vas: Vec<u64> = Vec::new();
+        let allow_direct_bl = matches!(self.isa.triple().architecture, Architecture::Aarch64(_));
         {
             let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
             let entry_block = builder.create_block();
@@ -591,6 +616,12 @@ impl Translator {
                 cur_xmm_dirty_after: 0,
                 cur_gpr_live_after: analysis.gpr_mask,
                 cur_xmm_live_after: analysis.xmm_mask,
+                can_direct_call: &mut can_direct_call,
+                allow_direct_bl,
+                split_cold_blocks,
+                direct_callee_map: HashMap::new(),
+                direct_callee_vas: &mut direct_callee_vas,
+                direct_callee_sig: None,
             };
 
             let mut idx = 0usize;
@@ -654,17 +685,48 @@ impl Translator {
         }
 
         let mut ctrl = Default::default();
-        let compiled = ctx
-            .compile(self.isa.as_ref(), &mut ctrl)
-            .map_err(|e| LowerError::Compile(format!("at 0x{:x}: {:?}", guest_va, e)))?;
+        let (code, raw_relocs) = {
+            let compiled = ctx
+                .compile(self.isa.as_ref(), &mut ctrl)
+                .map_err(|e| LowerError::Compile(format!("at 0x{:x}: {:?}", guest_va, e)))?;
+            let code = compiled.code_buffer().to_vec();
+            let mut raw_relocs = Vec::new();
+            if !direct_callee_vas.is_empty() {
+                for rel in compiled.buffer.relocs() {
+                    if rel.kind == Reloc::Arm64Call {
+                        if let FinalizedRelocTarget::ExternalName(ExternalName::User(uref)) =
+                            rel.target
+                        {
+                            debug_assert_eq!(rel.addend, 0);
+                            raw_relocs.push((rel.offset, uref));
+                        }
+                    }
+                }
+            }
+            (code, raw_relocs)
+        };
+
+        let mut direct_relocs = Vec::with_capacity(raw_relocs.len());
+        if !raw_relocs.is_empty() {
+            let user_funcs = ctx.func.params.user_named_funcs();
+            for (offset, uref) in raw_relocs {
+                let uname = &user_funcs[uref];
+                if uname.namespace == 0 {
+                    if let Some(&target_va) = direct_callee_vas.get(uname.index as usize) {
+                        direct_relocs.push((offset, target_va));
+                    }
+                }
+            }
+        }
 
         Ok(CompiledFunction {
             guest_va,
             guest_size: bytes.len() as u32,
-            code: compiled.code_buffer().to_vec(),
+            code,
             instruction_count: instrs.len(),
             inlined_calls,
             unsupported_opcodes,
+            direct_relocs,
         })
     }
 }
@@ -1526,6 +1588,12 @@ struct Lowerer<'a, 'b> {
     cur_xmm_dirty_after: u16,
     cur_gpr_live_after: u16,
     cur_xmm_live_after: u16,
+    can_direct_call: &'a mut dyn FnMut(u64) -> bool,
+    allow_direct_bl: bool,
+    split_cold_blocks: bool,
+    direct_callee_map: HashMap<u64, FuncRef>,
+    direct_callee_vas: &'a mut Vec<u64>,
+    direct_callee_sig: Option<SigRef>,
 }
 
 #[inline]
@@ -1534,6 +1602,44 @@ fn le_flags() -> MemFlags {
 }
 
 impl<'a, 'b> Lowerer<'a, 'b> {
+    #[inline]
+    fn mark_cold(&mut self, blk: cranelift_codegen::ir::Block) {
+        if self.split_cold_blocks {
+            self.builder.set_cold_block(blk);
+        }
+    }
+
+    fn try_direct_callee(&mut self, target_va: u64) -> Option<FuncRef> {
+        if !self.allow_direct_bl {
+            return None;
+        }
+        if let Some(&fref) = self.direct_callee_map.get(&target_va) {
+            return Some(fref);
+        }
+        if !(self.can_direct_call)(target_va) {
+            return None;
+        }
+        let idx = self.direct_callee_vas.len() as u32;
+        self.direct_callee_vas.push(target_va);
+        let sig = *self.direct_callee_sig.get_or_insert_with(|| {
+            let mut s = Signature::new(self.call_conv);
+            s.params.push(AbiParam::new(types::I64));
+            s.returns.push(AbiParam::new(types::I64));
+            self.builder.import_signature(s)
+        });
+        let name_ref = self
+            .builder
+            .func
+            .declare_imported_user_function(UserExternalName::new(0, idx));
+        let fref = self.builder.import_function(ExtFuncData {
+            name: ExternalName::user(name_ref),
+            signature: sig,
+            colocated: true,
+        });
+        self.direct_callee_map.insert(target_va, fref);
+        Some(fref)
+    }
+
     fn load_ctx_u64(&mut self, off: i32) -> Value {
         self.builder
             .ins()
@@ -2728,13 +2834,49 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.emit_tail_jump_external_val(target_v, Some(target_va));
     }
 
-    /// Direct or indirect external tail-jump chaining through 2-way L1 (bounded by `L1_MAX_TAIL_DEPTH`).
+    /// Direct or indirect external tail-jump chaining through direct `BL` (when AOT-colocated)
+    /// or 2-way L1 (bounded by `L1_MAX_TAIL_DEPTH`).
     fn emit_tail_jump_external_val(&mut self, target_v: Value, const_target: Option<u64>) {
         self.flush_masks_to_ctx(
             self.cur_gpr_dirty_after,
             self.cur_xmm_dirty_after,
             self.flags_used,
         );
+        if let Some(direct_fn) = const_target.and_then(|t_va| self.try_direct_callee(t_va)) {
+            let depth = self.load_ctx_u32(GuestContext::OFF_TAIL_DEPTH);
+            let depth_ok = self
+                .builder
+                .ins()
+                .icmp_imm(IntCC::UnsignedLessThan, depth, L1_MAX_TAIL_DEPTH);
+            let hit_blk = self.builder.create_block();
+            let miss_blk = self.builder.create_block();
+            self.mark_cold(miss_blk);
+
+            self.builder
+                .ins()
+                .brif(depth_ok, hit_blk, &[], miss_blk, &[]);
+
+            self.builder.switch_to_block(hit_blk);
+            let next_depth = self.builder.ins().iadd_imm(depth, 1);
+            self.store_ctx_u32(GuestContext::OFF_TAIL_DEPTH, next_depth);
+            let call = self.builder.ins().call(direct_fn, &[self.ctx_ptr]);
+            let ret_val = self.builder.inst_results(call)[0];
+            self.store_ctx_u32(GuestContext::OFF_TAIL_DEPTH, depth);
+            self.builder.ins().return_(&[ret_val]);
+
+            self.builder.switch_to_block(miss_blk);
+            let r = self
+                .builder
+                .ins()
+                .iconst(types::I32, ExitReason::JumpExternal as i64);
+            self.store_ctx_u32(GuestContext::OFF_EXIT_REASON, r);
+            self.store_ctx_u64(GuestContext::OFF_EXIT_TARGET, target_v);
+            self.store_ctx_u64(GuestContext::OFF_RIP, target_v);
+            self.builder.ins().return_(&[target_v]);
+            self.terminated = true;
+            return;
+        }
+
         let l1_base = self.load_ctx_u64(GuestContext::OFF_L1_CODE_CACHE);
         let has_l1 = self.builder.ins().icmp_imm(IntCC::NotEqual, l1_base, 0);
         let depth = self.load_ctx_u32(GuestContext::OFF_TAIL_DEPTH);
@@ -2747,6 +2889,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let probe_blk = self.builder.create_block();
         let hit_blk = self.builder.create_block();
         let miss_blk = self.builder.create_block();
+        self.mark_cold(miss_blk);
         self.builder.append_block_param(hit_blk, types::I64);
 
         self.builder
@@ -3987,10 +4130,17 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
             Call => {
                 // Evaluate target BEFORE pushing return IP (in case target uses [rsp+...])
-                let (target, const_target) = if ins.op_kind(0) == OpKind::NearBranch64
+                let direct_target_va = if ins.op_kind(0) == OpKind::NearBranch64
                     || ins.op_kind(0) == OpKind::NearBranch32
                 {
-                    let t_va = ins.near_branch_target();
+                    Some(ins.near_branch_target())
+                } else {
+                    None
+                };
+                let direct_fn = direct_target_va.and_then(|t_va| self.try_direct_callee(t_va));
+                let (target, const_target) = if direct_fn.is_some() {
+                    (self.ctx_ptr, direct_target_va) // unused in direct BL path
+                } else if let Some(t_va) = direct_target_va {
                     (
                         self.builder.ins().iconst(types::I64, t_va as i64),
                         Some(t_va),
@@ -4008,54 +4158,108 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     self.flags_used & FL_CF,
                 );
 
-                // Inline lock-free 2-way L1 BLR call chaining!
-                let l1_base = self.load_ctx_u64(GuestContext::OFF_L1_CODE_CACHE);
-                let has_l1 = self.builder.ins().icmp_imm(IntCC::NotEqual, l1_base, 0);
+                let (l1_check_tail_blk, l1_tail_blk, l1_propagate_blk, slow_blk_opt, unwind_blk, cont_blk, fast_ret, er) =
+                    if let Some(fref) = direct_fn {
+                        let l1_check_tail_blk = self.builder.create_block();
+                        let l1_tail_blk = self.builder.create_block();
+                        let l1_propagate_blk = self.builder.create_block();
+                        let unwind_blk = self.builder.create_block();
+                        let cont_blk = self.builder.create_block();
+                        self.mark_cold(l1_check_tail_blk);
+                        self.mark_cold(l1_tail_blk);
+                        self.mark_cold(l1_propagate_blk);
+                        self.mark_cold(unwind_blk);
+                        self.builder.append_block_param(unwind_blk, types::I64);
+                        self.builder.append_block_param(l1_propagate_blk, types::I64);
 
-                let l1_probe_blk = self.builder.create_block();
-                let l1_call_blk = self.builder.create_block();
-                let l1_check_tail_blk = self.builder.create_block();
-                let l1_tail_blk = self.builder.create_block();
-                let l1_propagate_blk = self.builder.create_block();
-                let slow_blk = self.builder.create_block();
-                let unwind_blk = self.builder.create_block();
-                let cont_blk = self.builder.create_block();
-                self.builder.append_block_param(l1_call_blk, types::I64);
-                self.builder.append_block_param(unwind_blk, types::I64);
-                self.builder.append_block_param(l1_propagate_blk, types::I64);
+                        // Direct intra-module AArch64 `BL`: zero L1 lookup, zero BLR, zero miss stub!
+                        let fast_call = self.builder.ins().call(fref, &[self.ctx_ptr]);
+                        let fast_ret = self.builder.inst_results(fast_call)[0];
+                        let er = self.load_ctx_u32(GuestContext::OFF_EXIT_REASON);
+                        let er_ret = self
+                            .builder
+                            .ins()
+                            .icmp_imm(IntCC::Equal, er, ExitReason::Return as i64);
+                        let ip_ok = self.builder.ins().icmp(IntCC::Equal, fast_ret, ret_ip);
+                        let fast_ok = self.builder.ins().band(er_ret, ip_ok);
+                        self.builder
+                            .ins()
+                            .brif(fast_ok, cont_blk, &[], l1_check_tail_blk, &[]);
+                        (
+                            l1_check_tail_blk,
+                            l1_tail_blk,
+                            l1_propagate_blk,
+                            None,
+                            unwind_blk,
+                            cont_blk,
+                            fast_ret,
+                            er,
+                        )
+                    } else {
+                        // Inline lock-free 2-way L1 BLR call chaining!
+                        let l1_base = self.load_ctx_u64(GuestContext::OFF_L1_CODE_CACHE);
+                        let has_l1 = self.builder.ins().icmp_imm(IntCC::NotEqual, l1_base, 0);
 
-                self.builder
-                    .ins()
-                    .brif(has_l1, l1_probe_blk, &[], slow_blk, &[]);
+                        let l1_probe_blk = self.builder.create_block();
+                        let l1_call_blk = self.builder.create_block();
+                        let l1_check_tail_blk = self.builder.create_block();
+                        let l1_tail_blk = self.builder.create_block();
+                        let l1_propagate_blk = self.builder.create_block();
+                        let slow_blk = self.builder.create_block();
+                        let unwind_blk = self.builder.create_block();
+                        let cont_blk = self.builder.create_block();
+                        self.mark_cold(l1_check_tail_blk);
+                        self.mark_cold(l1_tail_blk);
+                        self.mark_cold(l1_propagate_blk);
+                        self.mark_cold(slow_blk);
+                        self.mark_cold(unwind_blk);
+                        self.builder.append_block_param(l1_call_blk, types::I64);
+                        self.builder.append_block_param(unwind_blk, types::I64);
+                        self.builder.append_block_param(l1_propagate_blk, types::I64);
 
-                // Probe 2-way L1 table (compile-time constant offset for direct CALL rel32!)
-                self.builder.switch_to_block(l1_probe_blk);
-                self.emit_l1_probe(l1_base, target, const_target, l1_call_blk, slow_blk);
+                        self.builder
+                            .ins()
+                            .brif(has_l1, l1_probe_blk, &[], slow_blk, &[]);
 
-                // Direct BLR to compiled AArch64 callee (zero dispatcher overhead!)
-                self.builder.switch_to_block(l1_call_blk);
-                let fn_ptr = self.builder.block_params(l1_call_blk)[0];
-                let mut callee_sig = Signature::new(self.call_conv);
-                callee_sig.params.push(AbiParam::new(types::I64));
-                callee_sig.returns.push(AbiParam::new(types::I64));
-                let callee_sig_ref = self.builder.import_signature(callee_sig);
-                let fast_call =
-                    self.builder
-                        .ins()
-                        .call_indirect(callee_sig_ref, fn_ptr, &[self.ctx_ptr]);
-                let fast_ret = self.builder.inst_results(fast_call)[0];
-                let er = self.load_ctx_u32(GuestContext::OFF_EXIT_REASON);
-                let er_ret = self
-                    .builder
-                    .ins()
-                    .icmp_imm(IntCC::Equal, er, ExitReason::Return as i64);
-                let ip_ok = self.builder.ins().icmp(IntCC::Equal, fast_ret, ret_ip);
-                let fast_ok = self.builder.ins().band(er_ret, ip_ok);
-                self.builder
-                    .ins()
-                    .brif(fast_ok, cont_blk, &[], l1_check_tail_blk, &[]);
+                        // Probe 2-way L1 table (compile-time constant offset for direct CALL rel32!)
+                        self.builder.switch_to_block(l1_probe_blk);
+                        self.emit_l1_probe(l1_base, target, const_target, l1_call_blk, slow_blk);
 
-                // Non-fast return from L1 callee: handle tail-call (JumpExternal) vs unwind/trap
+                        // Direct BLR to compiled AArch64 callee (zero dispatcher overhead!)
+                        self.builder.switch_to_block(l1_call_blk);
+                        let fn_ptr = self.builder.block_params(l1_call_blk)[0];
+                        let mut callee_sig = Signature::new(self.call_conv);
+                        callee_sig.params.push(AbiParam::new(types::I64));
+                        callee_sig.returns.push(AbiParam::new(types::I64));
+                        let callee_sig_ref = self.builder.import_signature(callee_sig);
+                        let fast_call =
+                            self.builder
+                                .ins()
+                                .call_indirect(callee_sig_ref, fn_ptr, &[self.ctx_ptr]);
+                        let fast_ret = self.builder.inst_results(fast_call)[0];
+                        let er = self.load_ctx_u32(GuestContext::OFF_EXIT_REASON);
+                        let er_ret = self
+                            .builder
+                            .ins()
+                            .icmp_imm(IntCC::Equal, er, ExitReason::Return as i64);
+                        let ip_ok = self.builder.ins().icmp(IntCC::Equal, fast_ret, ret_ip);
+                        let fast_ok = self.builder.ins().band(er_ret, ip_ok);
+                        self.builder
+                            .ins()
+                            .brif(fast_ok, cont_blk, &[], l1_check_tail_blk, &[]);
+                        (
+                            l1_check_tail_blk,
+                            l1_tail_blk,
+                            l1_propagate_blk,
+                            Some(slow_blk),
+                            unwind_blk,
+                            cont_blk,
+                            fast_ret,
+                            er,
+                        )
+                    };
+
+                // Non-fast return from callee: handle tail-call (JumpExternal) vs unwind/trap
                 self.builder.switch_to_block(l1_check_tail_blk);
                 let is_tail = self
                     .builder
@@ -4096,29 +4300,31 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let prop_ret = self.builder.block_params(l1_propagate_blk)[0];
                 self.builder.ins().return_(&[prop_ret]);
 
-                // Slow path: L1 miss or host Win32/Vulkan call -> runtime_call_guest
-                self.builder.switch_to_block(slow_blk);
-                let cbs = self.load_ctx_u64(GuestContext::OFF_CALLBACKS);
-                let cb_fn = self.builder.ins().load(
-                    types::I64,
-                    MemFlags::trusted(),
-                    cbs,
-                    GuestContext::CB_OFF_CALL_GUEST,
-                );
-                let mut sig = Signature::new(self.call_conv);
-                sig.params.push(AbiParam::new(types::I64));
-                sig.params.push(AbiParam::new(types::I64));
-                sig.returns.push(AbiParam::new(types::I64));
-                let sig_ref = self.builder.import_signature(sig);
-                let call_inst =
+                if let Some(slow_blk) = slow_blk_opt {
+                    // Slow path: L1 miss or host Win32/Vulkan call -> runtime_call_guest
+                    self.builder.switch_to_block(slow_blk);
+                    let cbs = self.load_ctx_u64(GuestContext::OFF_CALLBACKS);
+                    let cb_fn = self.builder.ins().load(
+                        types::I64,
+                        MemFlags::trusted(),
+                        cbs,
+                        GuestContext::CB_OFF_CALL_GUEST,
+                    );
+                    let mut sig = Signature::new(self.call_conv);
+                    sig.params.push(AbiParam::new(types::I64));
+                    sig.params.push(AbiParam::new(types::I64));
+                    sig.returns.push(AbiParam::new(types::I64));
+                    let sig_ref = self.builder.import_signature(sig);
+                    let call_inst =
+                        self.builder
+                            .ins()
+                            .call_indirect(sig_ref, cb_fn, &[self.ctx_ptr, target]);
+                    let actual_ret = self.builder.inst_results(call_inst)[0];
+                    let matched = self.builder.ins().icmp(IntCC::Equal, actual_ret, ret_ip);
                     self.builder
                         .ins()
-                        .call_indirect(sig_ref, cb_fn, &[self.ctx_ptr, target]);
-                let actual_ret = self.builder.inst_results(call_inst)[0];
-                let matched = self.builder.ins().icmp(IntCC::Equal, actual_ret, ret_ip);
-                self.builder
-                    .ins()
-                    .brif(matched, cont_blk, &[], unwind_blk, &[actual_ret]);
+                        .brif(matched, cont_blk, &[], unwind_blk, &[actual_ret]);
+                }
 
                 // Unwind propagation (regs already flushed in ctx by callee/dispatcher!)
                 self.builder.switch_to_block(unwind_blk);

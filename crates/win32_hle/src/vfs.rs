@@ -101,6 +101,35 @@ pub struct VirtualFs {
     resolved_paths: RwLock<HashMap<String, PathBuf>>,
 }
 
+/// Decides whether to drop Linux page-cache pages after reading an asset slice.
+/// - Always keeps the first 64 KiB (UnityFS headers / block tables) resident.
+/// - Always evicts `.vtc2` one-shot tile streams (`kind == 0`).
+/// - Keeps repeated `.bundle` reads and small `< 128 KiB` `.bundle` chunks warm so
+///   animation/mesh re-reads avoid disk thrashing while huge one-shot payloads still drop.
+#[cfg(any(unix, test))]
+#[inline]
+fn should_evict_asset_read(kind: usize, start_off: u64, n: usize, repeated: bool) -> bool {
+    if n == 0 || start_off < 65536 {
+        return false;
+    }
+    if kind == 0 {
+        return true;
+    }
+    !repeated && n >= 131_072
+}
+
+#[inline]
+fn is_recent_asset_hit(recent: &[(u64, usize); 64], start_off: u64, len: usize) -> bool {
+    let end = start_off.saturating_add(len as u64);
+    recent.iter().any(|&(off, rlen)| {
+        if off == u64::MAX || rlen == 0 {
+            return false;
+        }
+        let rend = off.saturating_add(rlen as u64);
+        start_off < rend && off < end
+    })
+}
+
 impl VirtualFs {
     pub fn new(game_dir: PathBuf, save_dir: PathBuf, temp_dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&save_dir);
@@ -599,11 +628,15 @@ impl VirtualFs {
                 let read = std::os::windows::fs::FileExt::seek_read(file, dst, start_off);
                 let n = read.map_err(|_| 5u32)?;
                 let ns = start.elapsed().as_nanos() as u64;
-                // Evict one-shot streamed payload pages from Linux page cache so 2+ GiB of dead
-                // file cache stops pushing Unity's anonymous heap into zRAM swap. Keep the first
-                // 64 KiB (file headers/block directories) resident.
+                let slot = (start_off.wrapping_mul(0x9e3779b97f4a7c15) >> 58) as usize;
+                let key = (start_off, dst.len());
+                let exact_repeat = cursor.recent[slot] == key;
+                let overlap_repeat = exact_repeat || (cursor.kind == 1 && is_recent_asset_hit(&cursor.recent, start_off, n));
+                // Evict one-shot streamed payload pages from Linux page cache while keeping
+                // headers (< 64 KiB), small `.bundle` metadata/clip reads (< 128 KiB), and
+                // repeated `.bundle` chunks warm.
                 #[cfg(unix)]
-                if n > 0 && start_off >= 65536 && (cursor.kind == 0 || n >= 32768) {
+                if should_evict_asset_read(cursor.kind, start_off, n, overlap_repeat) {
                     use std::os::unix::io::AsRawFd;
                     unsafe {
                         libc::posix_fadvise(
@@ -614,15 +647,15 @@ impl VirtualFs {
                         );
                     }
                 }
+                #[cfg(not(unix))]
+                let _ = overlap_repeat;
                 if cursor.kind==1 {if let Some(cb)=&self.on_bundle{cb(cursor.file_id,start_off,n as u64,ns);}}
                 let stats = &self.reads[cursor.kind];
                 stats.calls.fetch_add(1, Ordering::Relaxed);
                 stats.bytes.fetch_add(n as u64, Ordering::Relaxed);
                 stats.time_ns.fetch_add(ns, Ordering::Relaxed);
                 stats.max_ns.fetch_max(ns, Ordering::Relaxed);
-                let slot = (start_off.wrapping_mul(0x9e3779b97f4a7c15) >> 58) as usize;
-                let key = (start_off, dst.len());
-                if cursor.recent[slot] == key {
+                if exact_repeat {
                     stats.repeats.fetch_add(1, Ordering::Relaxed);
                 }
                 cursor.recent[slot] = key;
@@ -1013,8 +1046,13 @@ impl VirtualFs {
                 #[cfg(unix)]
                 {
                     use std::os::unix::io::AsRawFd;
-                    let drop_cache = asset.is_some()
-                        || path
+                    let drop_cache = match asset.as_ref() {
+                        Some(cur) if cur.kind == 1 => file
+                            .metadata()
+                            .ok()
+                            .map_or(true, |m| m.len() >= 8 * 1024 * 1024),
+                        Some(_) => true,
+                        None => path
                             .extension()
                             .and_then(|e| e.to_str())
                             .is_some_and(|e| {
@@ -1022,7 +1060,8 @@ impl VirtualFs {
                                     || e.eq_ignore_ascii_case("resource")
                                     || e.eq_ignore_ascii_case("assets")
                                     || e.eq_ignore_ascii_case("bank")
-                            });
+                            }),
+                    };
                     if drop_cache {
                         unsafe {
                             libc::posix_fadvise(
@@ -1328,4 +1367,21 @@ fn turbo_unified_mount_rejects_incomplete_or_bad_receipt() {
     assert_eq!(vfs.mount_turbo_unified(&root, 3), (false, false, false));
     assert!(vfs.world.is_empty());
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn smart_fadvise_keeps_headers_small_and_repeated_bundles_warm() {
+    assert!(!should_evict_asset_read(0, 0, 262_144, false));
+    assert!(should_evict_asset_read(0, 65536, 4096, false));
+    assert!(should_evict_asset_read(0, 65536, 4096, true));
+    // `.bundle` (kind == 1): keep small (<128 KiB) & repeated chunks warm, evict large one-shots.
+    assert!(!should_evict_asset_read(1, 65536, 65536, false));
+    assert!(should_evict_asset_read(1, 65536, 131_072, false));
+    assert!(!should_evict_asset_read(1, 65536, 262_144, true));
+
+    let mut recent = [(u64::MAX, 0usize); 64];
+    assert!(!is_recent_asset_hit(&recent, 0x20000, 0x20000));
+    recent[3] = (0x20000, 0x10000);
+    assert!(is_recent_asset_hit(&recent, 0x28000, 0x20000));
+    assert!(!is_recent_asset_hit(&recent, 0x30000, 0x10000));
 }

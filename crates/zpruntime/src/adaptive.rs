@@ -21,6 +21,7 @@ const UNLOADED: u64 = 0xad4fa0;
 const DEQUEUE: u64 = 0x28d2d40;
 const GO_ACTIVATE: u64 = 0xfb3500;
 const GO_BUDGET_MOVING_US: u64 = 2500;
+const GO_BUDGET_MOVING_40_US: u64 = 1800;
 const GO_BUDGET_IDLE_US: u64 = 8000;
 
 /// Per-frame shared activation budget across all concurrent `GOActivation.MoveNext` coroutines.
@@ -35,18 +36,23 @@ struct GoBudget {
 }
 
 impl GoBudget {
-    fn should_defer(&mut self, frame: u64, moving: bool) -> bool {
+    fn should_defer(&mut self, frame: u64, moving: bool, target_us: u64, shared_bg_us: u64) -> bool {
         if self.frame != frame {
             self.frame = frame;
             self.ran = 0;
             self.spent_us = 0;
         }
         let limit = if moving {
-            GO_BUDGET_MOVING_US
+            if target_us <= 26_000 {
+                GO_BUDGET_MOVING_40_US
+            } else {
+                GO_BUDGET_MOVING_US
+            }
         } else {
             GO_BUDGET_IDLE_US
         };
-        if self.ran > 0 && self.spent_us >= limit {
+        let total = self.spent_us.max(shared_bg_us);
+        if self.ran > 0 && total >= limit {
             self.deferred += 1;
             true
         } else {
@@ -170,6 +176,8 @@ pub struct Adaptive {
     pages: Mutex<Pages>,
     seq: AtomicU64,
     us: AtomicU64,
+    target_frame_us: AtomicU64,
+    frame_bg_us: AtomicU64,
     busy: AtomicU64,
     deadline: AtomicU64,
     scene: AtomicU64,
@@ -215,6 +223,27 @@ impl Adaptive {
             && !self.chunk()
             && self.now() >= self.busy.load(Relaxed)
     }
+    pub fn set_target_fps(&self, fps: i32) {
+        let us = if fps > 0 {
+            1_000_000u64 / (fps.clamp(24, 60) as u64)
+        } else {
+            33_333
+        };
+        self.target_frame_us.store(us, Relaxed);
+    }
+    #[inline]
+    pub fn target_frame_us(&self) -> u64 {
+        let v = self.target_frame_us.load(Relaxed);
+        if v == 0 { 33_333 } else { v }
+    }
+    #[inline]
+    pub fn add_bg_work_us(&self, us: u64) {
+        self.frame_bg_us.fetch_add(us, Relaxed);
+    }
+    #[inline]
+    pub fn bg_work_us(&self) -> u64 {
+        self.frame_bg_us.load(Relaxed)
+    }
     pub fn jit(&self, ns: u64) {
         self.work[2].fetch_add(ns / 1000, Relaxed);
     }
@@ -243,6 +272,7 @@ impl Adaptive {
     pub fn present(&self, ns: i64, slept: i64) {
         let us = ns.max(0) as u64 / 1000;
         self.us.store(us, Relaxed);
+        self.frame_bg_us.store(0, Relaxed);
         let seq = self.seq.fetch_add(1, Relaxed) + 1;
         let (render, faults, switches) = sample_cpu();
         let [main, main_faults, main_switches] =
@@ -266,7 +296,8 @@ impl Adaptive {
         if self.in_world() && seq>2{
             self.window.lock().add(us,self.moving(),w.swap_kib.load(Relaxed));
         }
-        if us > 80000 && seq > 2 && self.in_world() {
+        let slow_thresh_us = if self.target_frame_us() <= 26_000 { 50_000 } else { 80_000 };
+        if us > slow_thresh_us && seq > 2 && self.in_world() {
             let mut q = self.slow.lock();
             if q.len() == 48 {
                 q.pop_front();
@@ -398,7 +429,12 @@ impl Adaptive {
             return None;
         }
         let frame = self.seq.load(Relaxed);
-        if self.go_budget.lock().should_defer(frame, self.moving()) {
+        if self.go_budget.lock().should_defer(
+            frame,
+            self.moving(),
+            self.target_frame_us(),
+            self.bg_work_us(),
+        ) {
             if state == 1 {
                 unsafe { ((this + 0x2C) as *mut i32).write(wait - 2) };
             } else {
@@ -527,8 +563,10 @@ impl Adaptive {
                     self.pace.lock().limit(
                         self.seq.load(Relaxed),
                         self.us.load(Relaxed),
+                        self.target_frame_us(),
                         self.moving(),
                         self.chunk(),
+                        self.bg_work_us(),
                     )
                 } else {
                     0
@@ -576,7 +614,9 @@ impl Adaptive {
             return;
         }
         if let Action::GoActivate(frame, t) = act {
-            self.go_budget.lock().record(frame, t.elapsed().as_micros() as u64);
+            let elapsed = t.elapsed().as_micros() as u64;
+            self.go_budget.lock().record(frame, elapsed);
+            self.add_bg_work_us(elapsed);
             return;
         }
         if seh::is_unwind_pending()
@@ -652,6 +692,7 @@ impl Adaptive {
                     if FRAME.with(Cell::get) > 0 {
                         self.pace.lock().uploaded(us, n);
                     }
+                    self.add_bg_work_us(us);
                     self.busy.fetch_max(self.now() + 750, Relaxed);
                 }
             }
@@ -700,22 +741,24 @@ mod tests {
     fn go_activation_budget_desynchronizes_without_starvation() {
         let mut b = GoBudget::default();
         // First activation on a frame is always allowed.
-        assert!(!b.should_defer(10, true));
+        assert!(!b.should_defer(10, true, 33_333, 0));
         b.record(10, 1200);
-        // Under moving budget (3500us), second fast activation still runs.
-        assert!(!b.should_defer(10, true));
+        // Under moving budget (2500us at 30 FPS), second fast activation still runs.
+        assert!(!b.should_defer(10, true, 33_333, 1200));
+        // Under 40 FPS target (1800us budget), shared bg work of 2000us defers immediately!
+        assert!(b.should_defer(10, true, 25_000, 2000));
         b.record(10, 3000);
-        // Now 4200us >= 3500us: third activation on frame 10 defers while moving.
-        assert!(b.should_defer(10, true));
-        assert_eq!(b.deferred, 1);
+        // Now 4200us >= 2500us: third activation on frame 10 defers while moving.
+        assert!(b.should_defer(10, true, 33_333, 4200));
+        assert_eq!(b.deferred, 2);
         // Idle budget is 8000us, so 4200us still fits when standing still.
-        assert!(!b.should_defer(10, false));
+        assert!(!b.should_defer(10, false, 33_333, 4200));
         // Next frame resets budget so deferred coroutine runs immediately.
-        assert!(!b.should_defer(11, true));
+        assert!(!b.should_defer(11, true, 33_333, 0));
         b.record(11, 20000);
         // Even a 20ms item only defers subsequent items on frame 11, never frame 12.
-        assert!(b.should_defer(11, false));
-        assert!(!b.should_defer(12, true));
+        assert!(b.should_defer(11, false, 33_333, 20000));
+        assert!(!b.should_defer(12, true, 33_333, 0));
     }
 
     #[test]

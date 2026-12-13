@@ -10,7 +10,9 @@ public final class TestGraphicsPrefs {
         assert first.profile()==1 && first.width(2712,1220)==1200;
         assert first.present==0 && first.workers==3 && first.fps==30 && first.pinCores;
         GraphicsPrefs eas = new GraphicsPrefs(Map.of("pin_cores_v10",false));
-        assert !eas.pinCores && eas.profile()==3;
+        assert !eas.pinCores && eas.profile()==4;
+        eas.preset(2);
+        assert eas.height==540 && eas.fps==40 && eas.world==3 && eas.workers==3 && !eas.high && eas.pinCores && eas.profile()==2;
         eas.preset(1);
         assert eas.pinCores && eas.profile()==1;
         GraphicsPrefs classic = new GraphicsPrefs(Map.of("scale_idx_v2",3,"low_vram_v1",false,
@@ -30,7 +32,7 @@ public final class TestGraphicsPrefs {
         assert invalid.profile()==1;
         assert GraphicsPrefs.recoveredMode(3,4)==4 && GraphicsPrefs.recoveredMode(3,2)==2;
         assert GraphicsPrefs.recoveredMode(1,2)==1 && GraphicsPrefs.recoveredMode(3,99)==3;
-        for (int p=0; p<3; p++) {
+        for (int p=0; p<4; p++) {
             classic.preset(p);
             assert classic.profile()==p;
         }

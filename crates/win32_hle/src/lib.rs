@@ -831,9 +831,9 @@ impl VirtualAllocRegion {
         })
     }
 
-    fn update(&mut self, start: usize, end: usize, prot: u32, total: &AtomicU64) {
+    fn update(&mut self, start: usize, end: usize, prot: u32, total: &AtomicU64) -> isize {
         let (first, limit) = self.run(start);
-        if first == prot && end <= limit { return; }
+        if first == prot && end <= limit { return 0; }
         let mut pos = start;
         let mut old = 0;
         while pos < end {
@@ -850,10 +850,12 @@ impl VirtualAllocRegion {
         if prot == 0 {
             self.committed_bytes -= old;
             total.fetch_sub(old as u64, Ordering::Relaxed);
+            -(old as isize)
         } else {
             let added = end - start - old;
             self.committed_bytes += added;
             total.fetch_add(added as u64, Ordering::Relaxed);
+            added as isize
         }
     }
 }
@@ -898,6 +900,8 @@ pub struct Win32Runtime {
     /// Overflow slot map if > 8192 host imports are ever registered.
     overflow_slots: Mutex<HashMap<u64, HostImportSlot>>,
     vm_regions: Mutex<BTreeMap<u64, VirtualAllocRegion>>,
+    /// Per-`caller_va` cumulative `(committed_bytes, commit_calls)` for diagnosing large pool owners.
+    vm_commit_callers: Mutex<HashMap<u64, (u64, u32)>>,
     /// Held for read during background `MADV_POPULATE_READ` and for write right before `munmap` on `MEM_RELEASE`.
     vm_prefault_gate: RwLock<()>,
     heap_live_bytes: AtomicU64,
@@ -971,6 +975,7 @@ impl Win32Runtime {
             slot_storage: Mutex::new(Vec::with_capacity(1024)),
             overflow_slots: Mutex::new(HashMap::new()),
             vm_regions: Mutex::new(BTreeMap::new()),
+            vm_commit_callers: Mutex::new(HashMap::new()),
             vm_prefault_gate: RwLock::new(()),
             heap_live_bytes: AtomicU64::new(0),
             heap_peak_bytes: AtomicU64::new(0),
@@ -1245,6 +1250,31 @@ impl Win32Runtime {
         )
     }
 
+    #[inline]
+    fn record_vm_commit_caller(&self, caller_va: u64, added_bytes: usize) {
+        if added_bytes == 0 || caller_va == 0 {
+            return;
+        }
+        let mut map = self.vm_commit_callers.lock();
+        let entry = map.entry(caller_va).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(added_bytes as u64);
+        entry.1 = entry.1.saturating_add(1);
+    }
+
+    /// Returns top `limit` `MEM_COMMIT` callers sorted by total newly committed bytes descending:
+    /// `(caller_va, total_bytes, call_count)`.
+    pub fn top_vm_commit_callers(&self, limit: usize) -> Vec<(u64, u64, u32)> {
+        let mut rows: Vec<(u64, u64, u32)> = self
+            .vm_commit_callers
+            .lock()
+            .iter()
+            .map(|(&va, &(bytes, cnt))| (va, bytes, cnt))
+            .collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1));
+        rows.truncate(limit);
+        rows
+    }
+
     pub fn virtual_alloc(&self, req_addr: u64, size: usize, alloc_type: u32, protect: u32) -> u64 {
         self.virtual_alloc_with_caller(req_addr, size, alloc_type, protect, 0)
     }
@@ -1277,7 +1307,11 @@ impl Win32Runtime {
                     self.vm_reset_bytes
                         .fetch_add((end - start) as u64, Ordering::Relaxed);
                 } else if is_commit {
-                    reg.update(start, end, protect.max(1), &self.vm_committed_bytes);
+                    let delta = reg.update(start, end, protect.max(1), &self.vm_committed_bytes);
+                    drop(map);
+                    if delta > 0 {
+                        self.record_vm_commit_caller(caller_va, delta as usize);
+                    }
                 }
                 return page;
             }
@@ -1315,6 +1349,7 @@ impl Win32Runtime {
             let committed = is_commit || !is_reserve;
             if committed {
                 self.vm_committed_bytes.fetch_add(aligned as u64, Ordering::Relaxed);
+                self.record_vm_commit_caller(caller_va, aligned);
             }
             self.vm_regions.lock().insert(
                 base,
@@ -1338,6 +1373,7 @@ impl Win32Runtime {
             let committed = is_commit || !is_reserve;
             if committed {
                 self.vm_committed_bytes.fetch_add(aligned as u64, Ordering::Relaxed);
+                self.record_vm_commit_caller(caller_va, aligned);
             }
             self.vm_regions.lock().insert(
                 base,
@@ -5139,5 +5175,31 @@ mod tests {
         assert_eq!(rt.prefault_committed_range(r_rw, 4096), Ok(0));
         let _ = rt.virtual_free(r_res, 0, 0x8000);
         let _ = rt.virtual_free(r_na, 0, 0x8000);
+    }
+
+    #[test]
+    fn test_vm_commit_caller_attribution_distinguishes_commit_from_reserve() {
+        let tmp = std::env::temp_dir().join(format!("zp_vm_commit_attr_{}", std::process::id()));
+        let rt = Win32Runtime::new(tmp.clone(), tmp.join("s"), tmp.join("t"), 1280, 720);
+        let reserve_va = 0x18000_1111u64;
+        let commit_a = 0x18000_2222u64;
+        let commit_b = 0x18000_3333u64;
+
+        let base = rt.virtual_alloc_with_caller(0, 262_144, 0x2000, 0x04, reserve_va);
+        assert!(base != 0);
+        assert!(rt.top_vm_commit_callers(5).is_empty(), "MEM_RESERVE must not count as commit");
+
+        // Commit 64 KiB from caller A and 128 KiB from caller B inside the reserved pool.
+        assert_eq!(rt.virtual_alloc_with_caller(base, 65_536, 0x1000, 0x04, commit_a), base);
+        assert_eq!(
+            rt.virtual_alloc_with_caller(base + 65_536, 131_072, 0x1000, 0x04, commit_b),
+            base + 65_536
+        );
+        // Re-committing already committed pages must add 0 bytes!
+        assert_eq!(rt.virtual_alloc_with_caller(base, 65_536, 0x1000, 0x04, commit_a), base);
+
+        let top = rt.top_vm_commit_callers(5);
+        assert_eq!(top, vec![(commit_b, 131_072, 1), (commit_a, 65_536, 1)]);
+        let _ = rt.virtual_free(base, 0, 0x8000);
     }
 }

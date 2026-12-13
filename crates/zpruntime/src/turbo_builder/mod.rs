@@ -1175,6 +1175,11 @@ fn prepare_unified_turbo(
             .map_err(|e| format!("write .ok: {e}"))?;
     }
 
+    // Refresh exact post-V9 AnimationClip stored-block ranges for telemetry.
+    if let Some(ranges) = build_or_load_v9_clip_ranges(&root) {
+        crate::android_log(&format!("[turbo-v9] clip_ranges9.bin ready ({} block ranges)", ranges.len()));
+    }
+
     // Commit final receipt atomically last.
     let receipt_tmp = root.join("verified.txt.part");
     fs::write(&receipt_tmp, UNIFIED_RECEIPT_TAG).map_err(|e| format!("write receipt: {e}"))?;
@@ -1198,6 +1203,121 @@ pub fn dir_size_bytes(path: &Path) -> u64 {
         }
     }
     sum
+}
+
+const CLIP_RANGES_MAGIC: &[u8; 8] = b"ZPCR0001";
+
+fn encode_clip_ranges(ranges: &[(u32, u64, u64)]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(12 + ranges.len() * 20);
+    buf.extend_from_slice(CLIP_RANGES_MAGIC);
+    buf.extend_from_slice(&(ranges.len() as u32).to_le_bytes());
+    for &(fid, start, end) in ranges {
+        buf.extend_from_slice(&fid.to_le_bytes());
+        buf.extend_from_slice(&start.to_le_bytes());
+        buf.extend_from_slice(&end.to_le_bytes());
+    }
+    buf
+}
+
+fn decode_clip_ranges(buf: &[u8]) -> Option<Vec<(u32, u64, u64)>> {
+    if buf.len() < 12 || &buf[..8] != CLIP_RANGES_MAGIC {
+        return None;
+    }
+    let count = unityfs::le_u32(buf, 8) as usize;
+    if buf.len() != 12usize.checked_add(count.checked_mul(20)?)? {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = 12 + i * 20;
+        let fid = unityfs::le_u32(buf, off);
+        let start = unityfs::le_u64(buf, off + 4);
+        let end = unityfs::le_u64(buf, off + 12);
+        out.push((fid, start, end));
+    }
+    Some(out)
+}
+
+/// Loads `world-turbo/clip_ranges9.bin` or computes exact stored-block byte ranges containing
+/// `AnimationClip` (class ID 74) objects across `world-turbo/{anim,scenes}` and caches them.
+pub fn build_or_load_v9_clip_ranges(root: &Path) -> Option<Vec<(u32, u64, u64)>> {
+    let cache_path = root.join("clip_ranges9.bin");
+    if let Ok(bytes) = fs::read(&cache_path) {
+        if let Some(parsed) = decode_clip_ranges(&bytes) {
+            if !parsed.is_empty() {
+                return Some(parsed);
+            }
+        }
+    }
+    let mut by_name: std::collections::BTreeMap<String, std::path::PathBuf> = std::collections::BTreeMap::new();
+    for sub in ["anim", "scenes"] {
+        let dir = root.join(sub);
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("bundle") {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    by_name.insert(name.to_string(), p);
+                }
+            }
+        }
+    }
+    if by_name.is_empty() {
+        return None;
+    }
+    let mut result: Vec<(u32, u64, u64)> = Vec::new();
+    for (name, path) in by_name {
+        let Some(fid) = name.get(..8).and_then(|s| u32::from_str_radix(s, 16).ok()) else {
+            continue;
+        };
+        let Ok(info) = parse_directory(&path) else {
+            continue;
+        };
+        let Ok(mut f) = File::open(&path) else {
+            continue;
+        };
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        for file in info.files.iter().filter(|fe| fe.file_type == 4) {
+            if let Ok(sf) = unityfs::read_serialized(&mut f, &info, file, false) {
+                for o in &sf.obs {
+                    if sf.types.get(o.type_idx) == Some(&74) {
+                        let a = file.start + o.off as u64;
+                        let b = a + o.len as u64;
+                        ranges.push((a, b));
+                    }
+                }
+            }
+        }
+        if ranges.is_empty() {
+            continue;
+        }
+        for b in &info.blocks {
+            let b_end = b.start + b.raw as u64;
+            if !ranges.iter().any(|&(a, z)| a < b_end && z > b.start) {
+                continue;
+            }
+            let c_start = b.off;
+            let c_end = b.off + b.c as u64;
+            if let Some(last) = result.last_mut() {
+                if last.0 == fid && last.2 == c_start {
+                    last.2 = c_end;
+                    continue;
+                }
+            }
+            result.push((fid, c_start, c_end));
+        }
+    }
+    if result.is_empty() {
+        return None;
+    }
+    result.sort_unstable_by_key(|&(fid, start, _)| (fid, start));
+    let tmp = root.join("clip_ranges9.bin.part");
+    if fs::write(&tmp, encode_clip_ranges(&result)).is_ok() {
+        let _ = fs::rename(&tmp, &cache_path);
+    }
+    Some(result)
 }
 
 pub fn clear_turbo_cache(files_dir: &Path, cache_dir: &Path) -> Result<(), String> {
@@ -1246,7 +1366,9 @@ mod tests {
     #[test]
     #[ignore]
     fn verify_full_on_device_turbo_sha256_bit_exact() {
-        let Some(game) = std::env::var_os("ZP_GAME_DIR").map(std::path::PathBuf::from) else { return; };
+        let game = std::env::var_os("ZP_GAME_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_default();
         if !game.join("ZeroParades.exe").is_file() {
             println!("PC game dir not found, skipping");
             return;
@@ -1291,5 +1413,14 @@ mod tests {
         assert!(check_world_ready(&game, &files_dir, &cache_dir, 2));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn clip_ranges9_encode_decode_roundtrip() {
+        let sample = vec![(0x1234_5678u32, 0x1000u64, 0x9000u64), (0xdead_beef, 0x4000, 0x14000)];
+        let enc = encode_clip_ranges(&sample);
+        assert_eq!(decode_clip_ranges(&enc), Some(sample));
+        assert_eq!(decode_clip_ranges(b"BADMAGIC1234"), None);
+        assert_eq!(decode_clip_ranges(&enc[..enc.len() - 1]), None);
     }
 }

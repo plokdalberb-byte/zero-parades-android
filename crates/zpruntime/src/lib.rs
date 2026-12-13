@@ -1421,11 +1421,18 @@ fn log_self_smaps_profile(rt: &RuntimeState) -> Option<String> {
     let vk_alloc_mb = rt.vk_thunk.vk_mem_total_bytes.load(Ordering::Relaxed) / (1024 * 1024);
     let (win32_heap_mb, win32_vm_mb) = rt.win32.memory_stats_mb();
     let (vm_dec_mb, vm_rst_mb, vm_rel_mb) = rt.win32.vm_reclaim_stats_mb();
+    let va_commits_str = rt
+        .win32
+        .top_vm_commit_callers(5)
+        .into_iter()
+        .map(|(caller, bytes, cnt)| format!("{}={}M({})", describe_va(rt, caller), bytes / (1024 * 1024), cnt))
+        .collect::<Vec<_>>()
+        .join(",");
     let msg = format!(
-        "[mem-prof] smaps(RSS+Swap MB): PE={}+{} | Arena={}+{} (used={}M) | VirtAlloc={}+{} ({} VMAs [{}] byCaller=[{}] reclaim={:.0}/{:.0}/{:.0}M) | Scudo={}+{} | OtherAnon={}+{} [{}] | File={}+{} | vkAlloc={}M win32Heap={:.0}M win32Vm={:.0}M",
+        "[mem-prof] smaps(RSS+Swap MB): PE={}+{} | Arena={}+{} (used={}M) | VirtAlloc={}+{} ({} VMAs [{}] byCaller=[{}] byCommit=[{}] reclaim={:.0}/{:.0}/{:.0}M) | Scudo={}+{} | OtherAnon={}+{} [{}] | File={}+{} | vkAlloc={}M win32Heap={:.0}M win32Vm={:.0}M",
         pe_rss / 1024, pe_sw / 1024,
         ar_rss / 1024, ar_sw / 1024, arena_used / (1024 * 1024),
-        va_rss / 1024, va_sw / 1024, va_cnt, va_top_str, va_callers_str, vm_dec_mb, vm_rst_mb, vm_rel_mb,
+        va_rss / 1024, va_sw / 1024, va_cnt, va_top_str, va_callers_str, va_commits_str, vm_dec_mb, vm_rst_mb, vm_rel_mb,
         sc_rss / 1024, sc_sw / 1024,
         oa_rss / 1024, oa_sw / 1024, oa_top_str,
         fi_rss / 1024, fi_sw / 1024,
@@ -1707,11 +1714,21 @@ fn initialize_tuned(
     let turbo_runtime = verified && (mode >= 3 || requested >= 2);
     android_log(&format!("[world] requested={requested} active={mode} turbo_rt={turbo_runtime} unified={unified_used} clips7={animations} scenes8={scenes}"));
     let world=stream::Stream::bind(&modules,&jit,profile,flags&4!=0,mode,turbo_runtime);
+    world.adaptive.set_target_fps(fps_limit);
     if world.turbo_runtime {for m in &modules.modules {world.adaptive.watch.bind(m,&jit);}}
     if animations {
         let w=world.adaptive.clone();
+        let dyn_blocks: Option<Vec<(u32, u64, u64)>> = if unified_used && scenes {
+            let r = turbo_builder::build_or_load_v9_clip_ranges(&files_root.join("world-turbo"));
+            if let Some(ref v) = r {
+                android_log(&format!("[turbo-v9] loaded {} dynamic AnimationClip block ranges", v.len()));
+            }
+            r
+        } else {
+            None
+        };
         win32.vfs.on_bundle=Some(Arc::new(move|id,off,n,ns|{
-            let blocks:&[(u32,u64,u64)]=if scenes {include!("clip_ranges8.in")}else{include!("clip_ranges.in")};
+            let blocks:&[(u32,u64,u64)]=if let Some(ref v)=dyn_blocks {v.as_slice()} else if scenes {include!("clip_ranges8.in")} else {include!("clip_ranges.in")};
             let i=blocks.partition_point(|&(f,_,end)|f<id || (f==id && end<=off));
             if let Some(&(f,start,_))=blocks.get(i){if f==id && start<off+n{w.watch.clip_us.fetch_add(ns/1000,Ordering::Relaxed);}}
         }));
@@ -2824,7 +2841,7 @@ mod tests {
 
     #[test]
     fn test_runtime_binds_all_real_zero_parades_core_modules_if_present() {
-        let Some(game_dir) = std::env::var_os("ZP_GAME_DIR").map(PathBuf::from) else { return; };
+        let game_dir = std::env::var_os("ZP_GAME_DIR").map(PathBuf::from).unwrap_or_default();
         if !game_dir.join("ZeroParades.exe").is_file() {
             return;
         }

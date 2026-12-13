@@ -315,9 +315,10 @@ public class LauncherActivity extends Activity {
     }
 
     private void graphics() {
-        String[] profiles = {t("Экономия","Battery saver"),t("Баланс","Balanced"),t("Качество","Quality"),t("Пользовательский","Custom")};
-        choice(t("Профиль","Profile"),profiles,custom?3:gfx.profile(),i -> {
-            custom=i==3;
+        String[] profiles = {t("Экономия","Battery saver"),t("Баланс","Balanced"),
+                t("Плавность 40 FPS","Smooth 40 FPS"),t("Качество","Quality"),t("Пользовательский","Custom")};
+        choice(t("Профиль","Profile"),profiles,custom?4:gfx.profile(),i -> {
+            custom=i==4;
             if (!custom) gfx.preset(i);
         });
         choice(t("Разрешение","Resolution"),new String[]{"360p","480p","540p","720p","900p","1080p"},

@@ -1,14 +1,28 @@
 //! Turbo frame controller. Times are monotonic, in ms except for upload costs.
 use std::collections::HashMap;
 
-fn quota(us: u64) -> u32 {
-    match us {
-        0..=34000 => 8,
-        34001..=45000 => 6,
-        45001..=60000 => 4,
-        60001..=80000 => 2,
-        _ => 1,
+fn quota_for_target(us: u64, target_us: u64) -> u32 {
+    let base = target_us.clamp(16_667, 41_667);
+    let t0 = (base * 102).div_ceil(100);
+    let t1 = (base * 135).div_ceil(100);
+    let t2 = (base * 180).div_ceil(100);
+    let t3 = (base * 240).div_ceil(100);
+    if us <= t0 {
+        8
+    } else if us <= t1 {
+        6
+    } else if us <= t2 {
+        4
+    } else if us <= t3 {
+        2
+    } else {
+        1
     }
+}
+
+#[cfg(test)]
+fn quota(us: u64) -> u32 {
+    quota_for_target(us, 33_333)
 }
 #[derive(Default)]
 pub(crate) struct Pace {
@@ -25,15 +39,33 @@ impl Pace {
             self.cost = per.max((self.cost * 3 + per) / 4).min(100_000);
         }
     }
-    pub fn limit(&mut self, seq: u64, us: u64, moving: bool, chunk: bool) -> u32 {
-        let mut target = if moving { quota(us) } else { 20 };
+    pub fn limit(
+        &mut self,
+        seq: u64,
+        us: u64,
+        target_us: u64,
+        moving: bool,
+        chunk: bool,
+        bg_spent_us: u64,
+    ) -> u32 {
+        let base = target_us.clamp(16_667, 41_667);
+        let slow_thresh = (base * 135).div_ceil(100);
+        let q = quota_for_target(us, base);
+        let mut target = if moving { q } else { 20 };
         if chunk {
             target = target.min(2)
         }
-        if moving || chunk || us > 45000 {
-            target = target.min((2000 / self.cost.max(1)).max(1) as u32);
-            if us > 45000 {
-                target = target.min(quota(us))
+        if moving || chunk || us > slow_thresh {
+            let max_vt_us = if base <= 26_000 { 1500u64 } else { 2000u64 };
+            let avail_us = max_vt_us.saturating_sub(bg_spent_us);
+            let cost_cap = if avail_us == 0 {
+                1
+            } else {
+                (avail_us / self.cost.max(1)).max(1) as u32
+            };
+            target = target.min(cost_cap);
+            if us > slow_thresh {
+                target = target.min(q)
             }
         }
         if self.budget == 0 || target < self.budget {
@@ -161,18 +193,27 @@ mod tests {
             [34000, 45000, 60000, 80000, 80001].map(quota),
             [8, 6, 4, 2, 1]
         );
+        // 40 FPS (25ms target) cuts earlier than 30 FPS: 25.5/33.75/45/60 ms.
+        assert_eq!(
+            [25500, 33750, 45000, 60000, 60001].map(|us| quota_for_target(us, 25_000)),
+            [8, 6, 4, 2, 1]
+        );
         let mut p = Pace::default();
-        assert_eq!(p.limit(1, 33000, true, false), 8);
-        assert_eq!(p.limit(2, 81000, true, false), 1);
+        assert_eq!(p.limit(1, 33000, 33_333, true, false, 0), 8);
+        assert_eq!(p.limit(2, 81000, 33_333, true, false, 0), 1);
         for i in 3..6 {
-            assert_eq!(p.limit(i, 33000, false, false), 1);
+            assert_eq!(p.limit(i, 33000, 33_333, false, false, 0), 1);
         }
-        assert_eq!(p.limit(6, 33000, false, false), 2);
+        assert_eq!(p.limit(6, 33000, 33_333, false, false, 0), 2);
         for i in 7..20 {
-            assert_eq!(p.limit(i, 33000, true, true), 2);
+            assert_eq!(p.limit(i, 33000, 33_333, true, true, 0), 2);
         }
         p.uploaded(4200, 2);
-        assert_eq!(p.limit(20, 33000, true, false), 1);
+        assert_eq!(p.limit(20, 33000, 33_333, true, false, 0), 1);
+        // Shared frame budget: if GOActivation/Crowd already used 2000us this frame, VT drops to 1.
+        let mut p40 = Pace::default();
+        assert_eq!(p40.limit(1, 24000, 25_000, true, false, 0), 8);
+        assert_eq!(p40.limit(2, 24000, 25_000, true, false, 1600), 1);
     }
     #[test]
     fn age_only_visible_preserve_records() {

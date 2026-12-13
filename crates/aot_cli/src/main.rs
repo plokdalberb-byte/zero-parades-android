@@ -10,13 +10,49 @@ use pe_loader::ParsedPe64;
 use rayon::prelude::*;
 use rejit_x64::{AotBundle, AotFuncRecord, AotModuleBundle, TargetArch, Translator};
 
-/// GameAssembly.dll RVAs intercepted by zpruntime hooks — never inline these during AOT.
+/// GameAssembly.dll RVAs intercepted by zpruntime hooks — never inline or direct-BL these during AOT.
 const GAME_ASSEMBLY_EXCLUDED_RVAS: &[u32] = &[
     0x6E04B0, 0x6E0740, 0x72F020, 0x74F000, 0x751B50, 0x761C50, 0xABD250, 0xAD39C0, 0xAD3A20,
     0xAD3D70, 0xAD41B0, 0xAD4760, 0xAD4FA0, 0xAD5060, 0xAD6F20, 0xADD000, 0xADE120, 0xADFD40,
     0xBA51A0, 0xFB2E80, 0xFB30F0, 0xFB3500, 0xFB3F10, 0xFB40B0, 0xFB40F0, 0xFB43A0, 0x28D2D40,
     0x408AB70, 0x40AE9B0, 0x412CE20, 0x485C920,
 ];
+
+/// AmplifyTextureNative.dll hooked export RVA (`TranscodeCrunchToBC`).
+const AMPLIFY_EXCLUDED_RVAS: &[u32] = &[0x72A0];
+
+#[inline]
+fn encode_arm64_bl(delta_bytes: i64) -> Option<u32> {
+    if (delta_bytes & 3) != 0 || !(-0x0800_0000i64..=0x07FF_FFFCi64).contains(&delta_bytes) {
+        return None;
+    }
+    Some(0x9400_0000u32 | (((delta_bytes >> 2) as u32) & 0x03FF_FFFF))
+}
+
+/// Emits a 12-byte position-independent AArch64 veneer (`adrp x16; add x16; br x16`)
+/// reaching ±4 GiB from a 4 KiB-aligned `.text.zphot` section (`.balign 16384`).
+fn emit_arm64_pic_veneer(code_buf: &mut Vec<u8>, target_off: u64) -> u64 {
+    while (code_buf.len() & 3) != 0 {
+        code_buf.push(0);
+    }
+    let veneer_off = code_buf.len() as u64;
+    let page_delta = ((target_off >> 12) as i64) - ((veneer_off >> 12) as i64);
+    assert!(
+        (-(1i64 << 20)..(1i64 << 20)).contains(&page_delta),
+        "AArch64 ADRP veneer target out of +-4 GiB range: delta={} pages",
+        page_delta
+    );
+    let immlo = (page_delta as u32) & 0x3;
+    let immhi = ((page_delta >> 2) as u32) & 0x7_FFFF;
+    let adrp_x16 = 0x9000_0000u32 | (immlo << 29) | (immhi << 5) | 16;
+    let page_off = (target_off as u32) & 0xFFF;
+    let add_x16 = 0x9100_0000u32 | (page_off << 10) | (16 << 5) | 16;
+    let br_x16 = 0xD61F_0200u32;
+    code_buf.extend_from_slice(&adrp_x16.to_le_bytes());
+    code_buf.extend_from_slice(&add_x16.to_le_bytes());
+    code_buf.extend_from_slice(&br_x16.to_le_bytes());
+    veneer_off
+}
 
 const ZERO_PARADES_MODULES: &[&str] = &[
     "ZeroParades.exe",
@@ -49,7 +85,8 @@ fn main() {
     let mut emit_hot_dir: Option<PathBuf> = None;
     let mut inline_leaves = false;
 
-    let mut profiles = HashSet::new();
+    let mut profiles: HashMap<(String, u32), u32> = HashMap::new();
+    let mut next_rank = 0u32;
     let mut i = 3;
     while i < args.len() {
         match args[i].as_str() {
@@ -85,10 +122,15 @@ fn main() {
                 {
                     let mut row = line.split_whitespace();
                     if let (Some(name), Some(rva)) = (row.next(), row.next()) {
-                        profiles.insert((
+                        let key = (
                             name.to_ascii_lowercase(),
                             u32::from_str_radix(rva, 16).expect("profile RVA"),
-                        ));
+                        );
+                        profiles.entry(key).or_insert_with(|| {
+                            let r = next_rank;
+                            next_rank = next_rank.saturating_add(1);
+                            r
+                        });
                     }
                 }
                 i += 2;
@@ -106,6 +148,7 @@ fn main() {
 
     let t0 = Instant::now();
     let mut module_bundles = Vec::new();
+    let mut module_relocs: Vec<HashMap<u32, Vec<(u32, u64)>>> = Vec::new();
     let global_unsupported: Mutex<HashMap<Mnemonic, usize>> = Mutex::new(HashMap::new());
     let mut grand_total_funcs = 0usize;
     let mut grand_compiled = 0usize;
@@ -113,6 +156,7 @@ fn main() {
     let mut grand_total_insns = 0usize;
     let mut grand_unsup_insns = 0usize;
     let mut grand_inlined = 0usize;
+    let mut grand_direct_bl = 0usize;
 
     for rel in ZERO_PARADES_MODULES {
         let mod_path = game_dir.join(rel);
@@ -136,10 +180,10 @@ fn main() {
         let relocated_img = pe_loader::build_relocated_image_for_base(&pe, expected_base);
         let total_raw_pdata = pe.runtime_functions.len();
         let merged_ranges = pe.merged_runtime_function_ranges();
-        let hot: std::collections::HashSet<u32> = profiles
+        let hot_ranks: HashMap<u32, u32> = profiles
             .iter()
-            .filter(|(name, _)| name.eq_ignore_ascii_case(mod_file))
-            .map(|(_, rva)| *rva)
+            .filter(|((name, _), _)| name.eq_ignore_ascii_case(mod_file))
+            .map(|((_, rva), &rank)| (*rva, rank))
             .collect();
         let limit = if let Some(ll) = large_limit {
             if merged_ranges.len() > 6000 {
@@ -156,7 +200,7 @@ fn main() {
             .copied()
             .enumerate()
             .filter_map(|(i, f)| {
-                if i < limit || hot.contains(&f.0) {
+                if i < limit || hot_ranks.contains_key(&f.0) {
                     seen_rvas.insert(f.0);
                     Some(f)
                 } else {
@@ -167,7 +211,9 @@ fn main() {
         // Also compile profiled non-.pdata leaf helpers ONLY when they cleanly terminate in a
         // straight-line `ret` (avoiding 1 KiB trailing data/padding mis-decodes!).
         let mut extra_leaf = 0usize;
-        for &rva in &hot {
+        let mut hot_rvas_sorted: Vec<(u32, u32)> = hot_ranks.iter().map(|(&rva, &rk)| (rk, rva)).collect();
+        hot_rvas_sorted.sort_unstable();
+        for (_, rva) in hot_rvas_sorted {
             if seen_rvas.contains(&rva) {
                 continue;
             }
@@ -207,6 +253,8 @@ fn main() {
         let mut excluded_rvas: HashSet<u32> = pe.exports.iter().map(|e| e.rva).collect();
         if mod_file.eq_ignore_ascii_case("GameAssembly.dll") {
             excluded_rvas.extend(GAME_ASSEMBLY_EXCLUDED_RVAS.iter().copied());
+        } else if mod_file.eq_ignore_ascii_case("AmplifyTextureNative.dll") {
+            excluded_rvas.extend(AMPLIFY_EXCLUDED_RVAS.iter().copied());
         }
         let exec_ranges: Vec<(u32, u32)> = pe
             .sections
@@ -218,55 +266,112 @@ fn main() {
             })
             .collect();
 
-        let results: Vec<_> = funcs_slice
-            .par_iter()
-            .filter_map(|&(begin_rva, end_rva)| {
-                let start = begin_rva as usize;
-                let end = end_rva as usize;
-                if end <= start || end > relocated_img.len() {
+        // Direct AArch64 `BL` intra-module targets (only for contiguous `libzphot.so` output).
+        let use_direct_bl = emit_hot_dir.is_some();
+        let direct_targets: HashSet<u64> = if use_direct_bl {
+            funcs_slice
+                .iter()
+                .filter(|&&(begin_rva, end_rva)| {
+                    end_rva > begin_rva
+                        && (end_rva as usize) <= relocated_img.len()
+                        && !excluded_rvas.contains(&begin_rva)
+                })
+                .map(|&(begin_rva, _)| expected_base.wrapping_add(begin_rva as u64))
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
+        let compile_one = |begin_rva: u32, end_rva: u32, allowed_direct: &HashSet<u64>| {
+            let start = begin_rva as usize;
+            let end = end_rva as usize;
+            if end <= start || end > relocated_img.len() {
+                return None;
+            }
+            let bytes = &relocated_img[start..end];
+            let guest_va = expected_base.wrapping_add(begin_rva as u64);
+            let resolve_leaf = |target_va: u64| -> Option<Cow<'_, [u8]>> {
+                if !inline_leaves {
                     return None;
                 }
-                let bytes = &relocated_img[start..end];
-                let guest_va = expected_base.wrapping_add(begin_rva as u64);
-                let compiled = if inline_leaves {
-                    translator.compile_function_with_inliner(guest_va, bytes, |target_va| {
-                        let rva_u64 = target_va.checked_sub(expected_base)?;
-                        if rva_u64 >= relocated_img.len() as u64 {
-                            return None;
-                        }
-                        let rva = rva_u64 as u32;
-                        if excluded_rvas.contains(&rva) {
-                            return None;
-                        }
-                        let sec_end = exec_ranges
-                            .iter()
-                            .find(|&&(s, e)| rva >= s && rva < e)
-                            .map(|&(_, e)| e)?;
-                        let s = rva as usize;
-                        let limit = (sec_end as usize).min(relocated_img.len());
-                        let stop = (s + 128).min(limit);
-                        (stop > s).then_some(Cow::Borrowed(&relocated_img[s..stop]))
-                    })
-                } else {
-                    translator.compile_function(guest_va, bytes)
-                };
-                match compiled {
-                    Ok(cf) => Some((begin_rva, cf)),
-                    Err(_) => None,
+                let rva_u64 = target_va.checked_sub(expected_base)?;
+                if rva_u64 >= relocated_img.len() as u64 {
+                    return None;
                 }
-            })
+                let rva = rva_u64 as u32;
+                if excluded_rvas.contains(&rva) {
+                    return None;
+                }
+                let sec_end = exec_ranges
+                    .iter()
+                    .find(|&&(s, e)| rva >= s && rva < e)
+                    .map(|&(_, e)| e)?;
+                let s = rva as usize;
+                let limit = (sec_end as usize).min(relocated_img.len());
+                let stop = (s + 128).min(limit);
+                (stop > s).then_some(Cow::Borrowed(&relocated_img[s..stop]))
+            };
+            let compiled = if use_direct_bl {
+                translator.compile_function_with_opts(
+                    guest_va,
+                    bytes,
+                    resolve_leaf,
+                    |t_va| allowed_direct.contains(&t_va),
+                    true,
+                )
+            } else if inline_leaves {
+                translator.compile_function_with_inliner(guest_va, bytes, resolve_leaf)
+            } else {
+                translator.compile_function(guest_va, bytes)
+            };
+            compiled.ok().map(|cf| (begin_rva, end_rva, cf))
+        };
+
+        let mut results: Vec<_> = funcs_slice
+            .par_iter()
+            .filter_map(|&(begin_rva, end_rva)| compile_one(begin_rva, end_rva, &direct_targets))
             .collect();
+
+        // Safety guarantee: if any candidate target failed to compile, recompile only the
+        // callers referencing missing targets against the actually compiled target set.
+        if use_direct_bl {
+            let compiled_targets: HashSet<u64> = results
+                .iter()
+                .filter(|(rva, _, _)| !excluded_rvas.contains(rva))
+                .map(|&(rva, _, _)| expected_base.wrapping_add(rva as u64))
+                .collect();
+            if compiled_targets.len() < direct_targets.len() {
+                for slot in &mut results {
+                    if slot
+                        .2
+                        .direct_relocs
+                        .iter()
+                        .any(|&(_, t_va)| !compiled_targets.contains(&t_va))
+                    {
+                        if let Some((_, _, cf2)) = compile_one(slot.0, slot.1, &compiled_targets) {
+                            slot.2 = cf2;
+                        }
+                    }
+                }
+            }
+        }
 
         let mut mod_clean = 0usize;
         let mut mod_insns = 0usize;
         let mut mod_unsup = 0usize;
         let mut mod_inlined = 0usize;
+        let mut mod_direct_bl = 0usize;
         let mut aot_recs = Vec::with_capacity(results.len());
+        let mut mod_reloc_map: HashMap<u32, Vec<(u32, u64)>> = HashMap::new();
         {
             let mut umap = global_unsupported.lock().unwrap();
-            for (rva, cf) in results {
+            for (rva, _, cf) in results {
                 mod_insns += cf.instruction_count;
                 mod_inlined += cf.inlined_calls;
+                mod_direct_bl += cf.direct_relocs.len();
+                if !cf.direct_relocs.is_empty() {
+                    mod_reloc_map.insert(rva, cf.direct_relocs);
+                }
                 if cf.unsupported_opcodes.is_empty() {
                     mod_clean += 1;
                 } else {
@@ -283,13 +388,14 @@ fn main() {
             }
         }
 
-        aot_recs.sort_by_key(|r| (!hot.contains(&r.guest_rva), r.guest_rva));
-        if !hot.is_empty() {
+        // Physical hot-first order: profile rank 0..N first, remaining .pdata functions by RVA.
+        aot_recs.sort_by_key(|r| (hot_ranks.get(&r.guest_rva).copied().unwrap_or(u32::MAX), r.guest_rva));
+        if !hot_ranks.is_empty() {
             println!(
                 "{} priority functions in {}",
                 aot_recs
                     .iter()
-                    .filter(|r| hot.contains(&r.guest_rva))
+                    .filter(|r| hot_ranks.contains_key(&r.guest_rva))
                     .count(),
                 mod_file
             );
@@ -302,7 +408,7 @@ fn main() {
         };
 
         println!(
-            "  {:<26} funcs={:>6}/{:<6} (merged {}<-{} pdata) clean={:>6} inlined={:>5} insn_cov={:>6.2}% arm64={:>7.2} MiB ({:.2}s)",
+            "  {:<26} funcs={:>6}/{:<6} (merged {}<-{} pdata) clean={:>6} inlined={:>5} direct_bl={:>6} insn_cov={:>6.2}% arm64={:>7.2} MiB ({:.2}s)",
             mod_file,
             aot_recs.len(),
             funcs_slice.len(),
@@ -310,6 +416,7 @@ fn main() {
             total_raw_pdata,
             mod_clean,
             mod_inlined,
+            mod_direct_bl,
             insn_cov,
             code_bytes as f64 / 1048576.0,
             mt0.elapsed().as_secs_f64()
@@ -321,6 +428,7 @@ fn main() {
         grand_total_insns += mod_insns;
         grand_unsup_insns += mod_unsup;
         grand_inlined += mod_inlined;
+        grand_direct_bl += mod_direct_bl;
 
         module_bundles.push(AotModuleBundle {
             module_name: mod_file.to_string(),
@@ -329,6 +437,7 @@ fn main() {
             image_size: pe.size_of_image,
             functions: aot_recs,
         });
+        module_relocs.push(mod_reloc_map);
     }
 
     let bundle = AotBundle {
@@ -339,16 +448,14 @@ fn main() {
         std::fs::create_dir_all(hot_dir).expect("mkdir hot_dir");
         let total_records: usize = bundle.modules.iter().map(|m| m.functions.len()).sum();
         let mut idx_buf = Vec::with_capacity(16 + bundle.modules.len() * 96 + total_records * 16);
-        let mut code_buf = Vec::with_capacity(bundle.total_code_bytes());
+        let mut code_buf = Vec::with_capacity(bundle.total_code_bytes() + 65536);
         idx_buf.extend_from_slice(b"ZPHOT001");
         idx_buf.extend_from_slice(&(bundle.modules.len() as u32).to_le_bytes());
         idx_buf.extend_from_slice(&(total_records as u32).to_le_bytes());
 
-        let mut sorted_mods: Vec<(&AotModuleBundle, Vec<&AotFuncRecord>)> = Vec::with_capacity(bundle.modules.len());
+        // Write module descriptors first (record counts & cursor match RVA-sorted index records).
         let mut rec_cursor = 0u32;
         for m in &bundle.modules {
-            let mut recs: Vec<&AotFuncRecord> = m.functions.iter().collect();
-            recs.sort_by_key(|r| r.guest_rva);
             let mut name_field = [0u8; 64];
             let nb = m.module_name.as_bytes();
             let nlen = nb.len().min(63);
@@ -358,21 +465,79 @@ fn main() {
             idx_buf.extend_from_slice(&m.expected_base.to_le_bytes());
             idx_buf.extend_from_slice(&m.image_size.to_le_bytes());
             idx_buf.extend_from_slice(&rec_cursor.to_le_bytes());
-            idx_buf.extend_from_slice(&(recs.len() as u32).to_le_bytes());
+            idx_buf.extend_from_slice(&(m.functions.len() as u32).to_le_bytes());
             idx_buf.extend_from_slice(&0u32.to_le_bytes());
-            rec_cursor += recs.len() as u32;
-            sorted_mods.push((m, recs));
+            rec_cursor += m.functions.len() as u32;
         }
-        for (_, recs) in sorted_mods {
-            for r in recs {
+
+        // Emit physical machine code in HOT-FIRST order, patch intra-module direct AArch64 `BL`
+        // relocations (with PIC `adrp+add+br` fallback veneer if > ±128 MiB), and keep ONLY
+        // `hot_index.bin` records sorted by `guest_rva` for O(log N) binary search!
+        let mut total_patched_bl = 0usize;
+        let mut total_veneers = 0usize;
+        for (m, rel_map) in bundle.modules.iter().zip(module_relocs.iter()) {
+            let mut rva_to_off: HashMap<u32, u64> = HashMap::with_capacity(m.functions.len());
+            let mut idx_entries: Vec<(u32, u32, u64)> = Vec::with_capacity(m.functions.len());
+            for r in &m.functions {
                 while (code_buf.len() & 3) != 0 {
                     code_buf.push(0);
                 }
                 let code_off = code_buf.len() as u64;
                 code_buf.extend_from_slice(&r.code);
-                idx_buf.extend_from_slice(&r.guest_rva.to_le_bytes());
-                idx_buf.extend_from_slice(&(r.code.len() as u32).to_le_bytes());
-                idx_buf.extend_from_slice(&code_off.to_le_bytes());
+                rva_to_off.insert(r.guest_rva, code_off);
+                idx_entries.push((r.guest_rva, r.code.len() as u32, code_off));
+            }
+
+            let mut veneer_map: HashMap<u64, u64> = HashMap::new();
+            for r in &m.functions {
+                let Some(rels) = rel_map.get(&r.guest_rva) else {
+                    continue;
+                };
+                let caller_off = rva_to_off[&r.guest_rva];
+                for &(rel_off, target_va) in rels {
+                    let target_rva = u32::try_from(
+                        target_va
+                            .checked_sub(m.expected_base)
+                            .expect("direct BL target below module base"),
+                    )
+                    .expect("direct BL target RVA overflow");
+                    let target_off = *rva_to_off
+                        .get(&target_rva)
+                        .unwrap_or_else(|| panic!("missing direct BL target {}+0x{:x}", m.module_name, target_rva));
+                    let bl_off = caller_off + rel_off as u64;
+                    let slot = bl_off as usize;
+                    let orig = u32::from_le_bytes(code_buf[slot..slot + 4].try_into().unwrap());
+                    assert_eq!(
+                        orig, 0x9400_0000,
+                        "expected unpatched BL 0 at {}+0x{:x} (off 0x{:x}), found 0x{:08x}",
+                        m.module_name, r.guest_rva, rel_off, orig
+                    );
+                    let delta = target_off as i64 - bl_off as i64;
+                    let patched = if let Some(word) = encode_arm64_bl(delta) {
+                        word
+                    } else {
+                        let v_off = *veneer_map.entry(target_off).or_insert_with(|| {
+                            total_veneers += 1;
+                            emit_arm64_pic_veneer(&mut code_buf, target_off)
+                        });
+                        let v_delta = v_off as i64 - bl_off as i64;
+                        encode_arm64_bl(v_delta).unwrap_or_else(|| {
+                            panic!(
+                                "veneer out of +-128 MiB BL range in {} (bl=0x{:x}, veneer=0x{:x})",
+                                m.module_name, bl_off, v_off
+                            )
+                        })
+                    };
+                    code_buf[slot..slot + 4].copy_from_slice(&patched.to_le_bytes());
+                    total_patched_bl += 1;
+                }
+            }
+
+            idx_entries.sort_unstable_by_key(|&(rva, _, _)| rva);
+            for (rva, len, off) in idx_entries {
+                idx_buf.extend_from_slice(&rva.to_le_bytes());
+                idx_buf.extend_from_slice(&len.to_le_bytes());
+                idx_buf.extend_from_slice(&off.to_le_bytes());
             }
         }
         std::fs::write(hot_dir.join("hot_index.bin"), &idx_buf).expect("write hot_index.bin");
@@ -403,11 +568,13 @@ zp_hot_code_len:
 ";
         std::fs::write(hot_dir.join("zphot.S"), asm).expect("write zphot.S");
         println!(
-            "Emitted clean RO hot-so inputs -> {} (index={:.2} MiB, code={:.2} MiB, {} funcs)",
+            "Emitted clean RO hot-so inputs -> {} (index={:.2} MiB, code={:.2} MiB, {} funcs, direct_bl={}, veneers={})",
             hot_dir.display(),
             idx_buf.len() as f64 / 1048576.0,
             code_buf.len() as f64 / 1048576.0,
-            total_records
+            total_records,
+            total_patched_bl,
+            total_veneers
         );
     } else {
         if let Some(parent) = out_path.parent() {
@@ -424,11 +591,12 @@ zp_hot_code_len:
         100.0
     };
     println!(
-        "\nTOTAL: compiled {}/{} functions ({} 100%-clean, {} leaf calls inlined), instruction coverage {:.2}% ({} insns, {} fallback), bundle {:.2} MiB -> {} in {:.2}s",
+        "\nTOTAL: compiled {}/{} functions ({} 100%-clean, {} leaf calls inlined, {} direct BL), instruction coverage {:.2}% ({} insns, {} fallback), bundle {:.2} MiB -> {} in {:.2}s",
         grand_compiled,
         grand_total_funcs,
         grand_clean,
         grand_inlined,
+        grand_direct_bl,
         overall_cov,
         grand_total_insns,
         grand_unsup_insns,
@@ -445,5 +613,36 @@ zp_hot_code_len:
         for (op, cnt) in top.into_iter().take(20) {
             println!("  {:?}: {}", op, cnt);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arm64_bl_and_pic_veneer_encodings_are_exact() {
+        assert_eq!(encode_arm64_bl(0), Some(0x9400_0000));
+        assert_eq!(encode_arm64_bl(4), Some(0x9400_0001));
+        assert_eq!(encode_arm64_bl(-4), Some(0x97FF_FFFF));
+        assert_eq!(encode_arm64_bl(0x07FF_FFFC), Some(0x95FF_FFFF));
+        assert_eq!(encode_arm64_bl(-0x0800_0000), Some(0x9600_0000));
+        assert_eq!(encode_arm64_bl(0x0800_0000), None);
+        assert_eq!(encode_arm64_bl(-0x0800_0004), None);
+        assert_eq!(encode_arm64_bl(2), None);
+
+        let mut buf = vec![0u8; 0x2000];
+        let v_off = emit_arm64_pic_veneer(&mut buf, 0x0900_0124);
+        assert_eq!(v_off, 0x2000);
+        assert_eq!(buf.len(), 0x200C);
+        let w0 = u32::from_le_bytes(buf[0x2000..0x2004].try_into().unwrap());
+        let w1 = u32::from_le_bytes(buf[0x2004..0x2008].try_into().unwrap());
+        let w2 = u32::from_le_bytes(buf[0x2008..0x200C].try_into().unwrap());
+        // page_delta = (0x09000 - 0x2) = 0x8FFE -> immlo=2, immhi=0x23FF
+        assert_eq!(w0, 0x9000_0000 | (2 << 29) | (0x23FF << 5) | 16);
+        // add x16, x16, #0x124
+        assert_eq!(w1, 0x9100_0000 | (0x124 << 10) | (16 << 5) | 16);
+        // br x16
+        assert_eq!(w2, 0xD61F_0200);
     }
 }

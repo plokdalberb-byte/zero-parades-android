@@ -1487,6 +1487,66 @@ mod tests {
             .unwrap();
         assert!(!saw_leaf, "L1-excluded VA must never be resolved for leaf inlining");
     }
+
+    #[test]
+    fn test_aarch64_direct_bl_and_tail_call_relocations() {
+        let tr = Translator::new(TargetArch::AArch64Android).unwrap();
+        let caller_va = 0x18000_1000u64;
+        let callee_a = 0x18000_2000u64;
+        let callee_b = 0x18000_3000u64;
+        let excluded_c = 0x18000_4000u64;
+
+        // call callee_a; call excluded_c; jmp callee_b (tail call)
+        let mut code = Vec::new();
+        let rel_a = (callee_a as i64 - (caller_va + 5) as i64) as i32;
+        code.push(0xE8);
+        code.extend_from_slice(&rel_a.to_le_bytes());
+        let rel_c = (excluded_c as i64 - (caller_va + 10) as i64) as i32;
+        code.push(0xE8);
+        code.extend_from_slice(&rel_c.to_le_bytes());
+        let rel_b = (callee_b as i64 - (caller_va + 15) as i64) as i32;
+        code.push(0xE9);
+        code.extend_from_slice(&rel_b.to_le_bytes());
+
+        let base = tr.compile_function(caller_va, &code).unwrap();
+        assert!(base.direct_relocs.is_empty());
+
+        let direct = tr
+            .compile_function_with_opts(
+                caller_va,
+                &code,
+                |_| None,
+                |va| va == callee_a || va == callee_b,
+                true,
+            )
+            .unwrap();
+        assert!(direct.unsupported_opcodes.is_empty());
+        assert_eq!(direct.direct_relocs.len(), 2, "expected 2 direct BL relocs (call + tail jmp)");
+        assert!(
+            direct.direct_relocs.iter().any(|&(_, t)| t == callee_a),
+            "missing direct BL reloc for callee_a"
+        );
+        assert!(
+            direct.direct_relocs.iter().any(|&(_, t)| t == callee_b),
+            "missing direct BL reloc for tail callee_b"
+        );
+        assert!(
+            !direct.direct_relocs.iter().any(|&(_, t)| t == excluded_c),
+            "excluded target must never emit a direct BL"
+        );
+        for &(off, _) in &direct.direct_relocs {
+            let off = off as usize;
+            assert_eq!(off % 4, 0);
+            let insn = u32::from_le_bytes(direct.code[off..off + 4].try_into().unwrap());
+            assert_eq!(insn, 0x9400_0000, "expected unpatched AArch64 BL 0 at offset {}", off);
+        }
+        assert!(
+            direct.code.len() < base.code.len(),
+            "direct BL should shrink code: direct={} base={}",
+            direct.code.len(),
+            base.code.len()
+        );
+    }
 }
 
 #[cfg(test)]

@@ -58,10 +58,10 @@ final class GraphicsPrefs {
     }
 
     void preset(int index) {
-        height = index == 0 ? 480 : index == 1 ? 540 : 900;
-        fps = index == 0 ? 24 : 30;
-        world = index == 0 ? 2 : index == 1 ? 3 : 0;
-        high = index == 2;
+        height = index == 0 ? 480 : (index == 1 || index == 2) ? 540 : 900;
+        fps = index == 0 ? 24 : index == 2 ? 40 : 30;
+        world = index == 0 ? 2 : (index == 1 || index == 2) ? 3 : 0;
+        high = index == 3;
         workers = index == 0 ? 2 : 3;
         present = 0;
         characters = classic = false;
@@ -70,14 +70,14 @@ final class GraphicsPrefs {
 
     int profile() {
         GraphicsPrefs sample = new GraphicsPrefs(java.util.Collections.emptyMap());
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 4; i++) {
             sample.preset(i);
             if (height == sample.height && fps == sample.fps && workers == sample.workers
                     && world == sample.world && high == sample.high && !classic && !characters
                     && present == 0 && pinCores)
                 return i;
         }
-        return 3;
+        return 4;
     }
 
     int width(int displayWidth, int displayHeight) {
