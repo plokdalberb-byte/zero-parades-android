@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name" translatable="false">ZERO PARADES</string>
+    <style name="Launcher" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#131112</item>
+        <item name="android:windowSplashScreenBackground">#131112</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>
+        <item name="android:colorAccent">#FFCB42</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+    </style>
+</resources>

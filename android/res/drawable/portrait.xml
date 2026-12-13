@@ -1,0 +1,7 @@
+<!-- Scale the supplied 960 × 1440 cover to a 457 px square around the eye and collar.
+     Inset fractions are relative to the layer, independent of screen density. -->
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:insetLeft="-51%" android:insetRight="-59%"
+    android:insetTop="5%" android:insetBottom="-220%">
+    <bitmap android:src="@drawable/poster" android:gravity="fill" android:filter="true"/>
+</inset>

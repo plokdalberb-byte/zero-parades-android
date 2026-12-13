@@ -1,0 +1,13 @@
+cmake_minimum_required(VERSION 3.22)
+project(zpdriver LANGUAGES C CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/libs")
+add_link_options("-Wl,-z,max-page-size=16384" "-Wl,-z,common-page-size=16384")
+set(BUILD_SHARED_LIBS ON)
+add_subdirectory(../vendor/libadrenotools adrenotools)
+target_link_libraries(adrenotools log)
+add_library(zpdriver SHARED driver.cpp)
+target_include_directories(zpdriver PRIVATE ../vendor/libadrenotools/include)
+target_link_libraries(zpdriver PRIVATE android log dl)
+
