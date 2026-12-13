@@ -16,6 +16,33 @@ Unofficial clean-room **AOT + Lazy JIT x86-64 → AArch64 runtime**, Win32 / FMO
 
 ---
 
+## Screenshots (POCO X8 Pro · Mali-G720 MC8 · Android 15)
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/01_pavilion_plaza.jpg" alt="Pavilion Plaza on POCO X8 Pro"><br>
+      <sub>Open-world pavilion plaza — Direct Vulkan 1.3 + compute BC1–BC7</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/03_market_archway.jpg" alt="Market Archway & Café on POCO X8 Pro"><br>
+      <sub>Market archway &amp; café district with full lighting and shadows</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/04_stone_bridge.jpg" alt="Stone Bridge Intersection on POCO X8 Pro"><br>
+      <sub>Stone bridge intersection with touch RPG overlay (<code>Pad</code>)</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/02_waterfront_walk.jpg" alt="Waterfront Walk on POCO X8 Pro"><br>
+      <sub>Waterfront street — steady 25–30 FPS on 8 GB RAM</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
 ## Status & Tested Hardware
 
 ### What Works
