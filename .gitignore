@@ -1,0 +1,31 @@
+# Build outputs & local caches
+
+/target/
+/out/
+/android/build/
+
+# Android packages & signing keys (never commit private keystores!)
+*.apk
+*.aab
+*.idsig
+*.jks
+*.keystore
+
+# Game data, AOT bundles & local logs
+*.bin
+*.bin.idx
+*.bundle
+*.bundle.delta
+*.bundle.ok
+*.pack
+*.routes
+*.log
+*.csv
+*.bak
+
+# OS / IDE artifacts
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
