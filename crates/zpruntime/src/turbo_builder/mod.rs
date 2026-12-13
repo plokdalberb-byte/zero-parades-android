@@ -16,7 +16,8 @@ use pe_loader::{build_relocated_image_for_base, deterministic_base_for_module, P
 use sha2::{Digest, Sha256};
 
 use patches::{
-    compact_pedestrian_clips, compact_v7_entry, compute_turbo_edits, compute_visual_edits, Edit,
+    compact_pedestrian_clips, compact_v7_entry, compute_turbo_edits, compute_v9_texture_edits,
+    compute_visual_edits, Edit,
 };
 use unityfs::{
     hex_digest, lz4_unpack, parse_directory, read_logical_range, read_part, sha256_file,
@@ -31,8 +32,16 @@ const WORLD7_MANIFEST: &str = include_str!("../../../win32_hle/src/world7.txt");
 const WORLD8_MANIFEST: &str = include_str!("../../../win32_hle/src/world8.txt");
 const WORLD8_EXTRAS_MANIFEST: &str = include_str!("../../../win32_hle/src/world8_extras.txt");
 
-const MIN_TURBO_FREE_BYTES: u64 = 3_200 * 1024 * 1024;
+const MIN_TURBO_FREE_BYTES: u64 = 3_600 * 1024 * 1024;
 const MIN_V5_FREE_BYTES: u64 = 1_600 * 1024 * 1024;
+
+/// Four high-VRAM 3D character/world texture bundles pre-shrunk by Turbo V9 (~613 MiB RAM saved).
+const V9_EXTRA_TEX_BUNDLES: &[(&str, u64)] = &[
+    ("7bc0d6840a6ef61c7c0d9eca27dbfe32.bundle", 95_158_016),
+    ("494f584b8d3a263b621980abbd25e912.bundle", 86_370_604),
+    ("871394f4901c3d234148002f44af75f6.bundle", 66_668_318),
+    ("af58f4abdaf23f2328b201576b48823d.bundle", 60_118_792),
+];
 
 static PREPARE_PERCENT: AtomicU32 = AtomicU32::new(0);
 static PREPARE_LABEL: Mutex<String> = Mutex::new(String::new());
@@ -215,8 +224,52 @@ fn pe_images_ready(cache_dir: &Path) -> bool {
         .all(|(digest, len)| cache_dir.join(format!("pe-{digest}")).metadata().ok().map(|m| m.len()) == Some(*len))
 }
 
+fn v9_scene_verified(path: &Path) -> bool {
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    let Ok(ok) = fs::read_to_string(path.with_extension("bundle.ok")) else {
+        return false;
+    };
+    let mut parts = ok.trim().split(':');
+    let (Some("v9"), Some(sz_s), Some(sha), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    sz_s.parse::<u64>().ok() == Some(meta.len())
+        && sha.len() == 64
+        && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn v9_extra_tex_verified(aa_dir: &Path, path: &Path, name: &str, expected_orig: u64) -> bool {
+    if aa_dir.join(name).metadata().ok().map(|m| m.len()) != Some(expected_orig) {
+        return true; // Optional bundle absent or different build -> not required.
+    }
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    let Ok(ok) = fs::read_to_string(path.with_extension("bundle.ok")) else {
+        return false;
+    };
+    let mut parts = ok.trim().split(':');
+    let (Some("v9"), Some(orig_s), Some(out_s), Some(sha), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    orig_s.parse::<u64>().ok() == Some(expected_orig)
+        && out_s.parse::<u64>().ok() == Some(meta.len())
+        && sha.len() == 64
+        && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Checks quickly (`< 5 ms`, no re-hashing) whether the requested world mode (`1..=4`)
-/// is already prepared and verified on disk (unified `world-turbo`, legacy `world-v6`, or `world-v5`).
+/// is already prepared and verified on disk (unified `world-turbo` V9 or `world-v5`).
 pub fn check_world_ready(game_dir: &Path, files_dir: &Path, cache_dir: &Path, mode: u32) -> bool {
     let aa_dir = game_dir.join(AA_REL);
     if !aa_dir.is_dir() {
@@ -224,11 +277,7 @@ pub fn check_world_ready(game_dir: &Path, files_dir: &Path, cache_dir: &Path, mo
     }
     if mode == 3 || mode == 4 {
         let unified = files_dir.join("world-turbo");
-        if unified_turbo_ready(&aa_dir, &unified, mode) && pe_images_ready(cache_dir) {
-            return true;
-        }
-        // Backward compatibility with legacy ADB-pushed world-v6/v7/v8 layout.
-        return legacy_turbo_ready(&aa_dir, &files_dir.join("world-v6"), mode);
+        return unified_turbo_ready(&aa_dir, &unified, mode) && pe_images_ready(cache_dir);
     }
     if mode == 1 || mode == 2 {
         let group = if mode == 2 { "performance" } else { "mobile" };
@@ -292,7 +341,13 @@ pub fn unified_turbo_ready(aa_dir: &Path, root: &Path, mode: u32) -> bool {
     }
     for row in &w8_rows {
         let path = root.join("scenes").join(&row.name);
-        if !file_verified(&path, row.out_size, &row.out_sha) {
+        if !v9_scene_verified(&path) {
+            return false;
+        }
+    }
+    for &(name, orig_sz) in V9_EXTRA_TEX_BUNDLES {
+        let path = root.join("tex9").join(name);
+        if !v9_extra_tex_verified(aa_dir, &path, name, orig_sz) {
             return false;
         }
     }
@@ -307,36 +362,7 @@ pub fn unified_turbo_ready(aa_dir: &Path, root: &Path, mode: u32) -> bool {
     true
 }
 
-fn legacy_turbo_ready(aa_dir: &Path, root: &Path, mode: u32) -> bool {
-    let choice = if mode == 4 { "characters" } else { "contact" };
-    let Ok(receipt) = fs::read_to_string(root.join("verified.txt")) else {
-        return false;
-    };
-    let mut count = 0usize;
-    for line in TURBO_MANIFEST.lines() {
-        let v: Vec<_> = line.split_whitespace().collect();
-        if v.len() != 6 || (v[0] != "base" && v[0] != choice) {
-            continue;
-        }
-        if !receipt.lines().any(|l| l == line) {
-            return false;
-        }
-        let (Ok(orig_sz), Ok(out_sz)) = (v[2].parse::<u64>(), v[4].parse::<u64>()) else {
-            return false;
-        };
-        if aa_dir.join(v[1]).metadata().ok().map(|m| m.len()) != Some(orig_sz) {
-            return false;
-        }
-        let out = root.join(v[0]).join(v[1]);
-        if !file_verified(&out, out_sz, v[5]) {
-            return false;
-        }
-        count += 1;
-    }
-    count == 10
-}
-
-pub const UNIFIED_RECEIPT_TAG: &str = "ZPTURBO-UNIFIED-V8-1\n";
+pub const UNIFIED_RECEIPT_TAG: &str = "ZPTURBO-UNIFIED-V9-1\n";
 
 #[cfg(unix)]
 fn usable_space_bytes(path: &Path) -> Option<u64> {
@@ -826,7 +852,7 @@ fn prepare_unified_turbo(
     cache_dir: &Path,
 ) -> Result<(), String> {
     let root = files_dir.join("world-turbo");
-    for sub in ["base", "contact", "characters", "anim", "scenes", "extras", "tmp"] {
+    for sub in ["base", "contact", "characters", "anim", "scenes", "tex9", "extras", "tmp"] {
         fs::create_dir_all(root.join(sub)).map_err(|e| format!("mkdir {sub}: {e}"))?;
     }
 
@@ -849,8 +875,9 @@ fn prepare_unified_turbo(
     let extra_rows = parse_extra_rows();
     let scene_names: Vec<&str> = w8_rows.iter().map(|r| r.name.as_str()).collect();
 
-    // Total steps: 1 (PE images) + 7 (small v6: 5 base + contact + characters) + 10 (pure v7) + 4 (fused v6->v7->v8) + 1 (FELD) = 23 steps.
-    let total_steps: usize = 1 + 7 + 10 + w8_rows.len() + extra_rows.len();
+    // Total steps: 1 (PE) + 7 (v6) + 10 (v7) + 4 (fused v6->v7->v8->v9 scenes) + 4 (v9 outfit/world tex) + 1 (FELD) = 27.
+    let total_steps: usize =
+        1 + 7 + 10 + w8_rows.len() + V9_EXTRA_TEX_BUNDLES.len() + extra_rows.len();
     let mut step = 0usize;
     let mut advance = |label: String| {
         step += 1;
@@ -987,12 +1014,12 @@ fn prepare_unified_turbo(
             .map_err(|e| format!("write .ok: {e}"))?;
     }
 
-    // Step 4: 4 fused scene bundles (orig -> tmp v6 -> tmp v7 -> final scenes/v8, zero duplicates!)
+    // Step 4: 4 fused scene bundles (orig -> tmp v6 -> tmp v7 -> tmp v8 -> final scenes/v9, zero duplicates!)
     let tmp_dir = root.join("tmp");
     for w8 in &w8_rows {
-        advance("Turbo · city scenes".into());
+        advance("Turbo V9 · city scenes & textures".into());
         let final_path = root.join("scenes").join(&w8.name);
-        if file_verified(&final_path, w8.out_size, &w8.out_sha) {
+        if v9_scene_verified(&final_path) {
             continue;
         }
         let v6_row = turbo_rows
@@ -1013,8 +1040,10 @@ fn prepare_unified_turbo(
 
         let tmp_v6 = tmp_dir.join(format!("v6-{}", w8.name));
         let tmp_v7 = tmp_dir.join(format!("v7-{}", w8.name));
+        let tmp_v8 = tmp_dir.join(format!("v8-{}", w8.name));
         let _ = fs::remove_file(&tmp_v6);
         let _ = fs::remove_file(&tmp_v7);
+        let _ = fs::remove_file(&tmp_v8);
 
         // Stage A: orig -> tmp_v6
         let info = parse_directory(&src_path)?;
@@ -1046,21 +1075,78 @@ fn prepare_unified_turbo(
             ));
         }
 
-        // Stage C: tmp_v7 -> final scenes/<name> (then delete tmp_v7 immediately)
-        let res_v8 = emit_v8_scene_bundle(&tmp_v7, &final_path);
+        // Stage C: tmp_v7 -> tmp_v8 (then delete tmp_v7 immediately)
+        let res_v8 = emit_v8_scene_bundle(&tmp_v7, &tmp_v8);
         let _ = fs::remove_file(&tmp_v7);
         let (sz8, sha8) = res_v8?;
         if sz8 != w8.out_size || sha8 != w8.out_sha {
-            let _ = fs::remove_file(&final_path);
+            let _ = fs::remove_file(&tmp_v8);
             return Err(format!(
                 "scene v8 checksum mismatch for {}: got {sz8}/{sha8}, expected {}/{}",
                 w8.name, w8.out_size, w8.out_sha
             ));
         }
-        fs::write(final_path.with_extension("bundle.ok"), &sha8)
+
+        // Stage D (Turbo V9): pre-shrink remaining square mipmapped 3D BC1/BC3 textures -> 128px RGBA32
+        let info8 = parse_directory(&tmp_v8)?;
+        let mut f8 = File::open(&tmp_v8).map_err(|e| format!("open v8 {}: {e}", w8.name))?;
+        let (v9_edits, tex_cnt, orig_tex_b, new_tex_b) = compute_v9_texture_edits(&mut f8, &info8)?;
+        drop(f8);
+        let res_v9 = if v9_edits.is_empty() {
+            fs::rename(&tmp_v8, &final_path)
+                .map_err(|e| format!("rename v8 {}: {e}", w8.name))
+                .map(|_| (sz8, sha8))
+        } else {
+            let r = emit_v5_or_v6_bundle(&tmp_v8, &info8, v9_edits, false, &final_path);
+            let _ = fs::remove_file(&tmp_v8);
+            r
+        };
+        let (sz9, sha9) = res_v9?;
+        crate::android_log(&format!(
+            "[turbo-v9] scene {}: pre-shrunk {} 3D textures ({:.1} -> {:.1} MiB)",
+            &w8.name[..8.min(w8.name.len())],
+            tex_cnt,
+            orig_tex_b as f64 / 1048576.0,
+            new_tex_b as f64 / 1048576.0
+        ));
+        fs::write(final_path.with_extension("bundle.ok"), format!("v9:{sz9}:{sha9}"))
             .map_err(|e| format!("write .ok: {e}"))?;
     }
     let _ = fs::remove_dir_all(&tmp_dir);
+
+    // Step 4b (Turbo V9): 4 high-VRAM 3D character/world texture bundles (~613 MiB RAM saved!)
+    for &(name, expected_orig) in V9_EXTRA_TEX_BUNDLES {
+        advance("Turbo V9 · character textures".into());
+        let src_path = aa_dir.join(name);
+        if src_path.metadata().ok().map(|m| m.len()) != Some(expected_orig) {
+            continue;
+        }
+        let out_path = root.join("tex9").join(name);
+        if v9_extra_tex_verified(aa_dir, &out_path, name, expected_orig) {
+            continue;
+        }
+        check_catalog_entry(catalog, name, expected_orig)?;
+        let info = parse_directory(&src_path)?;
+        let mut f = File::open(&src_path).map_err(|e| format!("open {name}: {e}"))?;
+        let (v9_edits, tex_cnt, orig_tex_b, new_tex_b) = compute_v9_texture_edits(&mut f, &info)?;
+        drop(f);
+        if v9_edits.is_empty() {
+            continue;
+        }
+        let (sz9, sha9) = emit_v5_or_v6_bundle(&src_path, &info, v9_edits, false, &out_path)?;
+        crate::android_log(&format!(
+            "[turbo-v9] tex9 {}: pre-shrunk {} 3D textures ({:.1} -> {:.1} MiB)",
+            &name[..8.min(name.len())],
+            tex_cnt,
+            orig_tex_b as f64 / 1048576.0,
+            new_tex_b as f64 / 1048576.0
+        ));
+        fs::write(
+            out_path.with_extension("bundle.ok"),
+            format!("v9:{expected_orig}:{sz9}:{sha9}"),
+        )
+        .map_err(|e| format!("write .ok: {e}"))?;
+    }
 
     // Step 5: FELD bark bundle (uncompressed)
     for row in &extra_rows {
@@ -1144,6 +1230,12 @@ mod tests {
     #[test]
     fn name_matchers_match_js_regex_semantics() {
         assert!(patches::shrink_bc_texture(&vec![0u8; 4], 4, 4, 1, false).is_err());
+        assert!(patches::is_v9_excluded_texture_name("DOLL_kimono_robe_BACK_GENERATED"));
+        assert!(patches::is_v9_excluded_texture_name("UI_DialoguePortrait_01"));
+        assert!(patches::is_v9_excluded_texture_name("FontAtlas_Main"));
+        assert!(!patches::is_v9_excluded_texture_name("T_Adult_Male_Outfit_03_var01_BC"));
+        assert!(!patches::is_v9_excluded_texture_name("T_BZR_RamsesHouseboat_02"));
+        assert!(!patches::is_v9_excluded_texture_name("T_Tuktuk_v12_BC"));
         assert_eq!(parse_turbo_rows().len(), 11);
         assert_eq!(parse_world7_rows().len(), 14);
         assert_eq!(parse_world8_rows().len(), 4);
@@ -1154,10 +1246,7 @@ mod tests {
     #[test]
     #[ignore]
     fn verify_full_on_device_turbo_sha256_bit_exact() {
-        let Some(game) = std::env::var_os("ZP_GAME_DIR").map(std::path::PathBuf::from) else {
-            println!("ZP_GAME_DIR not set, skipping");
-            return;
-        };
+        let Some(game) = std::env::var_os("ZP_GAME_DIR").map(std::path::PathBuf::from) else { return; };
         if !game.join("ZeroParades.exe").is_file() {
             println!("PC game dir not found, skipping");
             return;

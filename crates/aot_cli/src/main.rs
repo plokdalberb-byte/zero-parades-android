@@ -37,7 +37,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
         eprintln!("Usage:");
-        eprintln!("  aot_cli <game_dir> <out.bin> [--limit-per-module N] [--large-limit N] [--modules mod1,mod2] [--profile module-rvas.txt] [--inline-leaves]");
+        eprintln!("  aot_cli <game_dir> <out.bin> [--limit-per-module N] [--large-limit N] [--modules mod1,mod2] [--profile module-rvas.txt] [--inline-leaves] [--emit-hot-dir DIR]");
         std::process::exit(1);
     }
 
@@ -46,6 +46,7 @@ fn main() {
     let mut limit_per_mod: Option<usize> = None;
     let mut large_limit: Option<usize> = None;
     let mut filter_mods: Option<Vec<String>> = None;
+    let mut emit_hot_dir: Option<PathBuf> = None;
     let mut inline_leaves = false;
 
     let mut profiles = HashSet::new();
@@ -55,6 +56,10 @@ fn main() {
             "--inline-leaves" => {
                 inline_leaves = true;
                 i += 1;
+            }
+            "--emit-hot-dir" if i + 1 < args.len() => {
+                emit_hot_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
             }
             "--limit-per-module" if i + 1 < args.len() => {
                 limit_per_mod = args[i + 1].parse().ok();
@@ -330,12 +335,88 @@ fn main() {
         arch: translator.arch_name(),
         modules: module_bundles,
     };
-    if let Some(parent) = out_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    if let Some(ref hot_dir) = emit_hot_dir {
+        std::fs::create_dir_all(hot_dir).expect("mkdir hot_dir");
+        let total_records: usize = bundle.modules.iter().map(|m| m.functions.len()).sum();
+        let mut idx_buf = Vec::with_capacity(16 + bundle.modules.len() * 96 + total_records * 16);
+        let mut code_buf = Vec::with_capacity(bundle.total_code_bytes());
+        idx_buf.extend_from_slice(b"ZPHOT001");
+        idx_buf.extend_from_slice(&(bundle.modules.len() as u32).to_le_bytes());
+        idx_buf.extend_from_slice(&(total_records as u32).to_le_bytes());
+
+        let mut sorted_mods: Vec<(&AotModuleBundle, Vec<&AotFuncRecord>)> = Vec::with_capacity(bundle.modules.len());
+        let mut rec_cursor = 0u32;
+        for m in &bundle.modules {
+            let mut recs: Vec<&AotFuncRecord> = m.functions.iter().collect();
+            recs.sort_by_key(|r| r.guest_rva);
+            let mut name_field = [0u8; 64];
+            let nb = m.module_name.as_bytes();
+            let nlen = nb.len().min(63);
+            name_field[..nlen].copy_from_slice(&nb[..nlen]);
+            idx_buf.extend_from_slice(&name_field);
+            idx_buf.extend_from_slice(&m.content_hash.to_le_bytes());
+            idx_buf.extend_from_slice(&m.expected_base.to_le_bytes());
+            idx_buf.extend_from_slice(&m.image_size.to_le_bytes());
+            idx_buf.extend_from_slice(&rec_cursor.to_le_bytes());
+            idx_buf.extend_from_slice(&(recs.len() as u32).to_le_bytes());
+            idx_buf.extend_from_slice(&0u32.to_le_bytes());
+            rec_cursor += recs.len() as u32;
+            sorted_mods.push((m, recs));
+        }
+        for (_, recs) in sorted_mods {
+            for r in recs {
+                while (code_buf.len() & 3) != 0 {
+                    code_buf.push(0);
+                }
+                let code_off = code_buf.len() as u64;
+                code_buf.extend_from_slice(&r.code);
+                idx_buf.extend_from_slice(&r.guest_rva.to_le_bytes());
+                idx_buf.extend_from_slice(&(r.code.len() as u32).to_le_bytes());
+                idx_buf.extend_from_slice(&code_off.to_le_bytes());
+            }
+        }
+        std::fs::write(hot_dir.join("hot_index.bin"), &idx_buf).expect("write hot_index.bin");
+        std::fs::write(hot_dir.join("hot_code.bin"), &code_buf).expect("write hot_code.bin");
+        let asm = "\
+.section .rodata.zphot,\"a\",@progbits
+.balign 16
+.global zp_hot_index
+.global zp_hot_index_len
+zp_hot_index:
+    .incbin \"hot_index.bin\"
+zp_hot_index_end:
+.balign 8
+zp_hot_index_len:
+    .quad zp_hot_index_end - zp_hot_index
+
+.section .text.zphot,\"ax\",@progbits
+.balign 16384
+.global zp_hot_code
+.global zp_hot_code_len
+zp_hot_code:
+    .incbin \"hot_code.bin\"
+zp_hot_code_end:
+.section .rodata.zphot,\"a\",@progbits
+.balign 8
+zp_hot_code_len:
+    .quad zp_hot_code_end - zp_hot_code
+";
+        std::fs::write(hot_dir.join("zphot.S"), asm).expect("write zphot.S");
+        println!(
+            "Emitted clean RO hot-so inputs -> {} (index={:.2} MiB, code={:.2} MiB, {} funcs)",
+            hot_dir.display(),
+            idx_buf.len() as f64 / 1048576.0,
+            code_buf.len() as f64 / 1048576.0,
+            total_records
+        );
+    } else {
+        if let Some(parent) = out_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        bundle
+            .write_to_file(&out_path)
+            .expect("Failed to write AOT bundle");
     }
-    bundle
-        .write_to_file(&out_path)
-        .expect("Failed to write AOT bundle");
 
     let overall_cov = if grand_total_insns > 0 {
         100.0 * (grand_total_insns - grand_unsup_insns) as f64 / grand_total_insns as f64

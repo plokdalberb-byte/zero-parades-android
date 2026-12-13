@@ -281,6 +281,19 @@ impl JitEngine {
         }
     }
 
+    /// Registers an already-mapped clean read-only executable function pointer (e.g., from
+    /// `libzphot.so`'s `r-xp` `.text` segment) directly into L2 and L1 with zero `ExecArena` RAM.
+    pub fn register_readonly_fn_ptr(&self, guest_va: u64, fn_ptr: CompiledFnPtr) -> CompiledFnPtr {
+        let mut cache = self.code_cache.write();
+        if let Some(&existing) = cache.get(&guest_va) {
+            return existing;
+        }
+        cache.insert(guest_va, fn_ptr);
+        self.try_publish_l1(guest_va, fn_ptr);
+        self.aot_loaded_count.fetch_add(1, Ordering::Relaxed);
+        fn_ptr
+    }
+
     /// Emits a pre-encoded native machine-code stub (e.g., an AArch64 Vulkan passthrough stub)
     /// into the executable arena and publishes it into the lock-free 2-way L1 cache at `guest_va`.
     pub fn register_native_stub(&self, guest_va: u64, code: &[u8]) -> Result<CompiledFnPtr, String> {

@@ -11,6 +11,7 @@ mod disk;
 mod watch;
 mod district;
 mod crowd;
+mod hot_so;
 pub mod turbo_builder;
 
 use std::collections::HashMap;
@@ -245,6 +246,7 @@ impl UnityScreen {
 pub struct RuntimeState {
     world:stream::Stream,
     crowd:crowd::Crowd,
+    hot_so: Option<hot_so::HotCodeSo>,
     lazy_aot: Option<disk::LazyAot>,
     aot_hot_path: PathBuf,
     disk: Option<disk::Disk>,
@@ -500,6 +502,15 @@ impl HostDelegate for ZeroParadesDelegate {
             }
         };
         if let Some((base, entry_opt, name, content_hash)) = loaded_info {
+            if let Some(ref hs) = self.state.hot_so {
+                let n = hs.activate_module(&name, content_hash, base);
+                if n > 0 {
+                    android_log(&format!(
+                        "[hot-so] Activated {} RO funcs for dynamic {} @ 0x{:X}",
+                        n, name, base
+                    ));
+                }
+            }
             let deferred = self
                 .state
                 .deferred_aot_bundles
@@ -1049,9 +1060,11 @@ fn execute_guest_loop(rt:&RuntimeState, ctx:&mut GuestContext, entry_rip:u64, st
             continue;
         }
 
-        // 2. Lock-free L1 + FxHash L2 lookup, fallback to lazy AOT/disk then Lazy JIT (with pure-leaf inlining)
+        // 2. Lock-free L1 + FxHash L2 lookup, then zero-copy clean RO `libzphot.so`, then AOT/disk/Lazy JIT
         let fn_ptr = if let Some(p) = rt.jit.lookup(cur_rip) {
             p
+        } else if let Some(ro_ptr) = rt.hot_so.as_ref().and_then(|hs| hs.lookup(cur_rip)) {
+            rt.jit.register_readonly_fn_ptr(cur_rip, ro_ptr)
         } else {
             let start = std::time::Instant::now();
             let from_pc = std::cell::Cell::new(false);
@@ -1725,6 +1738,19 @@ fn initialize_tuned(
         ));
     }
 
+    let hot_so = hot_so::HotCodeSo::open();
+    if let Some(ref hs) = hot_so {
+        for m in &modules.modules {
+            let n = hs.activate_module(&m.parsed.module_name, m.parsed.content_hash, m.loaded_base);
+            if n > 0 {
+                android_log(&format!(
+                    "[hot-so] Activated {} RO funcs for {} @ 0x{:X}",
+                    n, m.parsed.module_name, m.loaded_base
+                ));
+            }
+        }
+    }
+
     // Load AOT v5 bundle (ZPAOT005) for matching fixed-VA modules and stash plugin bundles for lazy DLL loads.
     // In Turbo/lazy mode (mode >= 3 && bit 128), preload only tiny boot modules + the hot/priority prefix
     // and demand-page cold AOT functions from F2FS to save ~60-75 MiB of anonymous RWX ExecArena RAM/swap.
@@ -1930,6 +1956,7 @@ fn initialize_tuned(
     let crowd=if scenes || world.turbo_runtime {crowd::Crowd::bind(&modules,world.base)}else{Default::default()};
     let state = Arc::new(RuntimeState {
         crowd,
+        hot_so,
         vt,
         lazy_aot,
         aot_hot_path,
@@ -2185,7 +2212,7 @@ pub fn start_guest_game(rt: &Arc<RuntimeState>) -> String {
                         rt_diag.jit_ns.swap(0, Ordering::Relaxed) / 1000,
                         rt_diag.jit_max_ns.swap(0, Ordering::Relaxed) / 1000,
                         rt_diag.vk_thunk.tile_stats()));
-                    if tick % 8 == 0 || tick == 4 {
+                    if (tick % 8 == 0 || tick == 4) && rt_diag.world.adaptive.idle() {
                         let _ = log_self_smaps_profile(&rt_diag);
                     }
                 }
@@ -2797,9 +2824,7 @@ mod tests {
 
     #[test]
     fn test_runtime_binds_all_real_zero_parades_core_modules_if_present() {
-        let Some(game_dir) = std::env::var_os("ZP_GAME_DIR").map(PathBuf::from) else {
-            return;
-        };
+        let Some(game_dir) = std::env::var_os("ZP_GAME_DIR").map(PathBuf::from) else { return; };
         if !game_dir.join("ZeroParades.exe").is_file() {
             return;
         }

@@ -24,6 +24,7 @@ pub struct Watch {
     pub sample: AtomicU64,
     pub sample_caller: AtomicU64,
     pub refaults: AtomicU64,
+    pub anon_refaults: AtomicU64,
     pub rss_kib: AtomicU64,
     pub swap_kib: AtomicU64,
     pub free_kib: AtomicU64,
@@ -153,12 +154,11 @@ fn parse_stat_majflt(stat: &str) -> Option<u64> {
     let rest = stat.rsplit_once(')')?.1;
     rest.split_whitespace().nth(9)?.parse().ok()
 }
-fn refaults() -> Option<u64> {
-    if let Ok(stat) = std::fs::read_to_string("/proc/self/stat") {
-        if let Some(maj) = parse_stat_majflt(&stat) {
-            return Some(maj);
-        }
-    }
+fn process_majflt() -> Option<u64> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    parse_stat_majflt(&stat)
+}
+fn cgroup_anon_refaults() -> Option<u64> {
     let cg = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     for l in cg.lines() {
         let mut p = l.splitn(3, ':');
@@ -180,17 +180,25 @@ fn refaults() -> Option<u64> {
     }
     None
 }
-fn decide(old: bool, free: u64, returns: u64, good: &mut u8) -> bool {
-    // Only enter emergency memory pressure when RAM is critically low (< 384 MiB)
-    // or very tight (< 550 MiB) alongside severe swap thrashing (>= 6000 majflt/s).
-    // At 650-900 MiB free RAM, HyperOS ZRAM refaults are normal and must NOT disable
-    // district hysteresis or vtcache.
-    if free < 384 * 1024 || (free < 550 * 1024 && returns >= 6000) {
+fn decide(old: bool, free: u64, majflt_s: u64, bad: &mut u8, good: &mut u8) -> bool {
+    // Immediate critical entry: < 384 MiB available or (< 550 MiB with severe >= 6000 majflt/s).
+    if free < 384 * 1024 || (free < 550 * 1024 && majflt_s >= 6000) {
+        *bad = 2;
         *good = 0;
-        true
-    } else if old && free >= 650 * 1024 {
+        return true;
+    }
+    // Confirmed 2-second ZRAM thrashing entry: catches sustained 2500-5000+ majflt/s storms
+    // observed at 600-850 MiB free RAM on 8 GiB HyperOS devices without reacting to 1s spikes.
+    let thrashing = (free < 650 * 1024 && majflt_s >= 2500) || (free < 850 * 1024 && majflt_s >= 5000);
+    if thrashing {
+        *good = 0;
+        *bad = bad.saturating_add(1);
+        return old || *bad >= 2;
+    }
+    *bad = 0;
+    if old && free >= 700 * 1024 && majflt_s < 1500 {
         *good = good.saturating_add(1);
-        *good < 3
+        *good < 5
     } else {
         *good = 0;
         old
@@ -206,8 +214,10 @@ pub fn start(rt: &Arc<RuntimeState>, slot: usize) {
             #[cfg(target_os = "android")]
             threads::apply_role(raw_os_tid(), 8, threads::Affinity::Little, "zp-frame");
             let mut last = Instant::now();
-            let mut good = 0;
-            let mut prev = refaults();
+            let mut bad = 0u8;
+            let mut good = 0u8;
+            let mut prev_maj = process_majflt();
+            let mut prev_anon = cgroup_anon_refaults();
             let mut frame = 0;
             let mut best = 0;
             let mut samples = [0u64; 64];
@@ -247,10 +257,14 @@ pub fn start(rt: &Arc<RuntimeState>, slot: usize) {
                     w.swap_kib
                         .store(field(&status, "VmSwap:").unwrap_or(0), Relaxed);
                 }
-                let next = refaults();
-                let delta = prev.zip(next).map(|(a, b)| b.saturating_sub(a));
-                prev = next;
-                w.refaults.store(delta.unwrap_or(u64::MAX), Relaxed);
+                let next_maj = process_majflt();
+                let delta_maj = prev_maj.zip(next_maj).map(|(a, b)| b.saturating_sub(a));
+                prev_maj = next_maj;
+                let next_anon = cgroup_anon_refaults();
+                let delta_anon = prev_anon.zip(next_anon).map(|(a, b)| b.saturating_sub(a));
+                prev_anon = next_anon;
+                w.refaults.store(delta_maj.unwrap_or(u64::MAX), Relaxed);
+                w.anon_refaults.store(delta_anon.unwrap_or(u64::MAX), Relaxed);
                 let meminfo = std::fs::read_to_string("/proc/meminfo").ok();
                 if let Some(ref s) = meminfo {
                     if let Some(fkb) = field(s, "MemFree:") {
@@ -261,7 +275,7 @@ pub fn start(rt: &Arc<RuntimeState>, slot: usize) {
                 let Some(kb) = free else { continue };
                 w.avail_kib.store(kb, Relaxed);
                 let old = rt.memory_pressure.load(Relaxed);
-                let new = decide(old, kb, delta.unwrap_or_default(), &mut good);
+                let new = decide(old, kb, delta_maj.unwrap_or_default(), &mut bad, &mut good);
                 if old != new
                     && rt
                         .memory_pressure
@@ -270,7 +284,7 @@ pub fn start(rt: &Arc<RuntimeState>, slot: usize) {
                 {
                     rt.vt.pressure(new);
                     android_log(&format!(
-                        "[memory7] low={new} available_kib={kb} anon_refaults={delta:?}"
+                        "[memory7] low={new} available_kib={kb} majflt_s={delta_maj:?} anon_refaults={delta_anon:?}"
                     ));
                 }
             }
@@ -380,18 +394,22 @@ fn start_prefault(rt: &Arc<RuntimeState>) {
 }
 #[test]
 fn pressure_hysteresis() {
+    let mut bad = 0;
     let mut good = 0;
-    // Healthy RAM (779 MiB / 797612 KiB, as observed on POCO X8 Pro) must NOT trigger pressure.
-    assert!(!decide(false, 797_612, 6209, &mut good));
-    // Very tight RAM (< 550 MiB) + heavy refaults (>= 6000) triggers pressure.
-    assert!(decide(false, 500_000, 6500, &mut good));
-    // Recovery requires 3 consecutive seconds of >= 650 MiB free RAM (even with ZRAM noise).
-    for _ in 0..2 {
-        assert!(decide(true, 700_000, 2500, &mut good));
+    // A single 1-second spike at 779 MiB must NOT trigger pressure immediately.
+    assert!(!decide(false, 797_612, 6209, &mut bad, &mut good));
+    // A second consecutive second of >= 5000 majflt/s at < 850 MiB DOES trigger pressure.
+    assert!(decide(false, 797_612, 6209, &mut bad, &mut good));
+    // Recovery requires 5 consecutive calm seconds (>= 700 MiB and < 1500 majflt/s).
+    assert!(decide(true, 750_000, 2500, &mut bad, &mut good));
+    for _ in 0..4 {
+        assert!(decide(true, 750_000, 800, &mut bad, &mut good));
     }
-    assert!(!decide(true, 700_000, 2500, &mut good));
+    assert!(!decide(true, 750_000, 800, &mut bad, &mut good));
+    // Very tight RAM (< 550 MiB) + heavy refaults (>= 6000) triggers immediately.
+    assert!(decide(false, 500_000, 6500, &mut bad, &mut good));
     // Critically low RAM (< 384 MiB) triggers immediately even with 0 refaults.
-    assert!(decide(false, 350_000, 0, &mut good));
+    assert!(decide(false, 350_000, 0, &mut bad, &mut good));
     assert_eq!(
         field("MemAvailable: 10000 kB", "MemAvailable:"),
         Some(10000)

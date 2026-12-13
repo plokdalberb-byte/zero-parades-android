@@ -22,6 +22,7 @@ const MAIN: u64 = 0x4094f30;
 const POSITION: u64 = 0x4147e60;
 const PROJECT: u64 = 0x4093e40;
 const MAX_PENDING: usize = 128;
+const MAX_PROBES: usize = 16;
 const BUDGET: u128 = 1500;
 const PREPARE_BUDGET: u128 = 4500;
 const OVERDUE_BUDGET: u128 = 2000;
@@ -50,6 +51,7 @@ pub struct Crowd {
     handles: Option<Handles>,
     queue: Mutex<Vec<Pending>>,
     last_pass: AtomicU64,
+    cursor: AtomicUsize,
     pub delayed: AtomicU64,
     pub restored: AtomicU64,
     pub cost: AtomicU64,
@@ -336,36 +338,67 @@ impl Crowd {
             }
         } else {
             let flush_all = !normal;
-            let mut done = 0;
-            q.retain(|p| {
-                // Once this frame's urgent cap is exhausted during normal gameplay, avoid
-                // spending extra guest calls probing remaining queued items until next frame.
-                if !flush_all && (done >= 3 || (done >= 1 && start.elapsed().as_micros() >= URGENT_BUDGET)) {
-                    return true;
-                }
-                let obj = c.run(h.get, p.handle, 0, 0);
-                if c.live(obj) {
-                    let tr = c.call(TRANSFORM, obj, 0);
-                    let urgent = !flush_all && !c.distant(camera, tr);
-                    if !allow(
-                        p.start.elapsed().as_millis() as u64,
-                        p.due,
-                        urgent,
-                        flush_all,
-                        done,
-                        start.elapsed().as_micros(),
-                    ) {
-                        return true;
+            let mut done = 0usize;
+            if flush_all {
+                for p in q.drain(..) {
+                    let obj = c.run(h.get, p.handle, 0, 0);
+                    if c.live(obj) {
+                        if c.call(SELF, obj, 0) as u8 == 0 {
+                            c.call(ACTIVE, obj, 1);
+                        }
+                        self.restored.fetch_add(1, Relaxed);
                     }
-                    if c.call(SELF, obj, 0) as u8 == 0 {
-                        c.call(ACTIVE, obj, 1);
-                        done += 1;
-                    }
-                    self.restored.fetch_add(1, Relaxed);
+                    c.run(h.free, p.handle, 0, 0);
                 }
-                c.run(h.free, p.handle, 0, 0);
-                false
-            });
+                self.cursor.store(0, Relaxed);
+            } else if !q.is_empty() {
+                // Bounded cyclic probe pass: inspect at most MAX_PROBES skins per frame and stop
+                // on URGENT_BUDGET even when done == 0, preventing 128x4 guest calls/frame stalls.
+                let len = q.len();
+                let start_idx = self.cursor.load(Relaxed) % len;
+                let mut probed = 0usize;
+                let mut keep = vec![true; len];
+                let mut next_cursor = start_idx;
+                for step in 0..len {
+                    let elapsed = start.elapsed().as_micros();
+                    if done >= 3 || probed >= MAX_PROBES || elapsed >= URGENT_BUDGET {
+                        break;
+                    }
+                    let idx = (start_idx + step) % len;
+                    next_cursor = (idx + 1) % len;
+                    probed += 1;
+                    let p = &q[idx];
+                    let obj = c.run(h.get, p.handle, 0, 0);
+                    if c.live(obj) {
+                        let tr = c.call(TRANSFORM, obj, 0);
+                        let urgent = !c.distant(camera, tr);
+                        if !allow(
+                            p.start.elapsed().as_millis() as u64,
+                            p.due,
+                            urgent,
+                            false,
+                            done,
+                            start.elapsed().as_micros(),
+                        ) {
+                            continue;
+                        }
+                        if c.call(SELF, obj, 0) as u8 == 0 {
+                            c.call(ACTIVE, obj, 1);
+                            done += 1;
+                        }
+                        self.restored.fetch_add(1, Relaxed);
+                    }
+                    c.run(h.free, p.handle, 0, 0);
+                    keep[idx] = false;
+                }
+                let mut k = 0usize;
+                q.retain(|_| {
+                    let v = keep[k];
+                    k += 1;
+                    v
+                });
+                self.cursor.store(if q.is_empty() { 0 } else { next_cursor % q.len() }, Relaxed);
+            }
         }
         *self.queue.lock() = q;
         self.cost

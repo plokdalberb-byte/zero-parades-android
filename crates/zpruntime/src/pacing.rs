@@ -75,9 +75,11 @@ impl Pages {
         self.submitted.remove(&address);
     }
     pub fn upload(&mut self, now: u64, budget: u32) -> u32 {
-        // Already submitted work is a FIFO. Never touch the queue or its locks.
+        // Already submitted work is a FIFO. Drip at most 2 overdue pages per frame so an
+        // expired backlog never floods a single frame with synchronous VT uploads.
         self.submitted.retain(|_, due| *due + 5000 > now);
-        budget.saturating_add(self.submitted.values().filter(|&&due| due <= now).count() as u32)
+        let overdue = self.submitted.values().filter(|&&due| due <= now).count() as u32;
+        budget.saturating_add(overdue.min(2))
     }
     pub fn select(
         &mut self,
@@ -185,9 +187,12 @@ mod tests {
         assert_eq!(p.select(3000, &mut l, 1, b, 1), Some(2));
         assert_eq!(l, [mandatory, c, a | (7 << 48), 8]);
         assert_eq!(p.select(5000, &mut l, 1, b, 1), Some(3));
-        assert_eq!(p.upload(5000, 1), 4);
+        // 3 submitted pages are overdue, but overdue catch-up is capped at +2/frame -> 1 + 2 = 3.
+        assert_eq!(p.upload(5000, 1), 3);
         p.ready(c as u32);
         assert_eq!(p.upload(5000, 1), 3);
+        p.ready(mandatory as u32);
+        assert_eq!(p.upload(5000, 1), 2);
         p.select(5100, &mut [], 0, b, 1);
         assert_eq!(p.select(5200, &mut l, 1, b, 1), Some(2));
         assert_eq!(l, [mandatory, c, a | (7 << 48), 8]);

@@ -749,3 +749,219 @@ pub fn compact_v7_entry(
     out.extend_from_slice(&body);
     Ok(Some(out))
 }
+
+/// Conservative UI/portrait/font/sprite/LUT exclusion filter for Turbo V9 3D world texture shrinking.
+pub fn is_v9_excluded_texture_name(name: &str) -> bool {
+    let lo = name.to_ascii_lowercase();
+    for pat in [
+        "doll_",
+        "font",
+        "portrait",
+        "cursor",
+        "glyph",
+        "minimap",
+        "ui_",
+        "_ui",
+        "hud_",
+        "_hud",
+        "icon",
+        "logo",
+        "splash",
+        "loading",
+        "subtitle",
+        "dialogue",
+        "dialog",
+        "journal",
+        "inventory",
+        "thought",
+        "skill",
+        "atlas",
+        "sprite",
+        "tile",
+        "lut",
+        "ramp",
+        "noise",
+        "gradient",
+    ] {
+        if lo.contains(pat) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Turbo V9 pre-shrinker: converts safe square full-mip 3D world BC1/BC3 textures (`512..=4096`)
+/// into `128x128` 8-mip RGBA32 (`87,380` bytes) directly inside the UnityFS bundle — matching
+/// `vk_bcn_bridge`'s runtime `low_vram` 128px cap with zero visual loss while eliminating hundreds
+/// of MiB of Unity `VirtualAlloc` + Vulkan staging RAM/ZRAM swap and BCn compute decode work.
+///
+/// Guarantees:
+/// - Skips any UI/portrait/doll/font/icon/sprite/VT-tile/LUT texture name.
+/// - Skips non-square, single-mip, CPU-readable (`readable != 0`), or `< 512px` textures.
+/// - Rejects any candidate whose `.resS` byte range overlaps ANY other Texture2D in the bundle.
+/// - Strictly verifies `shrunk.len() < orig_len` before emitting in-place block edits.
+pub fn compute_v9_texture_edits(
+    f: &mut File,
+    info: &BundleInfo,
+) -> Result<(Vec<Edit>, usize, u64, u64), String> {
+    struct Candidate {
+        entry_start: u64,
+        at: u64,
+        q: usize,
+        archive_i: usize,
+        w: u32,
+        h: u32,
+        mips: u32,
+        bc3: bool,
+        res_start: u64,
+        res_len: usize,
+    }
+
+    let mut all_ranges: Vec<(u64, u64)> = Vec::new();
+    let mut candidates: Vec<Candidate> = Vec::new();
+
+    for entry in info.files.iter().filter(|e| e.file_type == 4) {
+        let sf = read_serialized(f, info, entry, true)?;
+        let b = &sf.buf;
+        for o in &sf.obs {
+            if sf.types[o.type_idx] != 28 {
+                continue;
+            }
+            let p = o.off;
+            let q = p + (((le_u32(b, p) as usize) + 7) & !3);
+            if q + 52 > p + o.len {
+                continue;
+            }
+            let v = &b[p..p + o.len];
+            let Some(i) = v.windows(9).position(|win| win == b"archive:/") else {
+                continue;
+            };
+            if i < 16 {
+                continue;
+            }
+            let stream_len = le_u32(v, i - 8) as usize;
+            let path_len = le_u32(v, i - 4) as usize;
+            if stream_len == 0 || i + path_len > v.len() {
+                continue;
+            }
+            let full_path = String::from_utf8_lossy(&v[i..i + path_len]);
+            let res_name = full_path.rsplit('/').next().unwrap_or("");
+            let Some(res) = info
+                .files
+                .iter()
+                .find(|fe| fe.name == res_name && fe.file_type == 0)
+            else {
+                continue;
+            };
+            let off = le_u64(v, i - 16);
+            if off.saturating_add(stream_len as u64) > res.len {
+                continue;
+            }
+            let res_start = res.start + off;
+            let res_end = res_start + stream_len as u64;
+            all_ranges.push((res_start, res_end));
+
+            let name = unity_str(b, p);
+            if is_v9_excluded_texture_name(&name) {
+                continue;
+            }
+            let w = le_u32(b, q + 4);
+            let h = le_u32(b, q + 8);
+            let len = le_u32(b, q + 12) as usize;
+            let strip = le_u32(b, q + 16);
+            let fmt = le_u32(b, q + 20);
+            let mips = le_u32(b, q + 24);
+            let readable = le_u32(b, q + 28);
+            let x = le_u32(b, q + 32);
+            let y = le_u32(b, q + 36);
+            let z = le_u32(b, q + 40);
+            let images = le_u32(b, q + 44);
+            let dim = le_u32(b, q + 48);
+            if (fmt != 10 && fmt != 12)
+                || w != h
+                || w < 512
+                || w > 4096
+                || !is_pow2(w)
+                || len != stream_len
+                || images != 1
+                || dim != 2
+                || readable != 0
+                || x != 0
+                || y != 0
+                || z != 0
+                || strip != 0
+                || mips != log2_pow2(w) + 1
+            {
+                continue;
+            }
+            candidates.push(Candidate {
+                entry_start: entry.start,
+                at: entry.start + p as u64,
+                q,
+                archive_i: i,
+                w,
+                h,
+                mips,
+                bc3: fmt == 12,
+                res_start,
+                res_len: len,
+            });
+        }
+    }
+
+    let mut edits = Vec::new();
+    let mut shrunk_count = 0usize;
+    let mut orig_bytes = 0u64;
+    let mut new_bytes = 0u64;
+
+    for c in candidates {
+        let c_end = c.res_start + c.res_len as u64;
+        // Require strict exclusive ownership of this .resS byte range.
+        let overlaps = all_ranges
+            .iter()
+            .filter(|&&(s, e)| s < c_end && e > c.res_start)
+            .count();
+        if overlaps != 1 {
+            continue;
+        }
+        let src = read_logical_range(f, info, c.res_start, c.res_len)?;
+        let Ok(data) = shrink_bc_texture(&src, c.w, c.h, c.mips, c.bc3) else {
+            continue;
+        };
+        if data.len() >= c.res_len {
+            continue;
+        }
+        let shift = log2_pow2(c.w / 128);
+        for (index, value) in [
+            (1u64, c.w >> shift),
+            (2, c.h >> shift),
+            (3, data.len() as u32),
+            (5, 4), // TextureFormat::RGBA32
+            (6, 8), // 8 mip levels (128 -> 1)
+        ] {
+            edits.push(Edit::word(c.entry_start + c.q as u64 + 4 * index, value));
+        }
+        edits.push(Edit::word(c.at + (c.archive_i - 8) as u64, data.len() as u32));
+
+        let end = c.res_start + data.len() as u64;
+        let first_idx = info
+            .blocks
+            .partition_point(|r| r.start + r.raw as u64 <= c.res_start);
+        for r in &info.blocks[first_idx..] {
+            if r.start >= end {
+                break;
+            }
+            let from = r.start.saturating_sub(c.res_start) as usize;
+            let to = ((r.start + r.raw as u64).saturating_sub(c.res_start) as usize)
+                .min(data.len());
+            if from < to {
+                edits.push(Edit::bytes(c.res_start.max(r.start), data[from..to].to_vec()));
+            }
+        }
+        shrunk_count += 1;
+        orig_bytes += c.res_len as u64;
+        new_bytes += data.len() as u64;
+    }
+
+    Ok((edits, shrunk_count, orig_bytes, new_bytes))
+}

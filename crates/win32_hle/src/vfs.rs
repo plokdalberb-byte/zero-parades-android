@@ -234,9 +234,10 @@ impl VirtualFs {
             4 => "characters",
             _ => return (false, false, false),
         };
-        if fs::read_to_string(root.join("verified.txt")).as_deref().ok()
-            != Some("ZPTURBO-UNIFIED-V8-1\n")
-        {
+        let receipt = fs::read_to_string(root.join("verified.txt")).ok();
+        let is_v9 = receipt.as_deref() == Some("ZPTURBO-UNIFIED-V9-1\n");
+        let is_v8 = receipt.as_deref() == Some("ZPTURBO-UNIFIED-V8-1\n");
+        if !is_v9 && !is_v8 {
             return (false, false, false);
         }
         let aa = self
@@ -305,7 +306,7 @@ impl VirtualFs {
             next.insert(v[0].to_owned(), path);
         }
 
-        // 3. 4 final fused v6->v7->v8 uncompressed scene bundles
+        // 3. 4 final fused scene bundles (v8 exact or v9 with pre-shrunk 3D textures)
         for row in w8_manifest.lines() {
             let v: Vec<_> = row.split_whitespace().collect();
             if v.len() != 4 {
@@ -315,13 +316,24 @@ impl VirtualFs {
                 return (false, false, false);
             };
             let path = root.join("scenes").join(v[0]);
-            if path.metadata().ok().map(|m| m.len()) != Some(out_sz)
-                || fs::read_to_string(path.with_extension("bundle.ok"))
-                    .ok()
-                    .as_deref()
-                    .map(str::trim)
-                    != Some(v[3])
-            {
+            let ok_str = fs::read_to_string(path.with_extension("bundle.ok")).ok();
+            let valid = if is_v9 {
+                let actual_sz = path.metadata().ok().map(|m| m.len());
+                ok_str.as_deref().map(str::trim).is_some_and(|s| {
+                    let mut p = s.split(':');
+                    matches!(
+                        (p.next(), p.next(), p.next(), p.next()),
+                        (Some("v9"), Some(sz_s), Some(sha), None)
+                            if sz_s.parse::<u64>().ok() == actual_sz
+                                && sha.len() == 64
+                                && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                    )
+                })
+            } else {
+                path.metadata().ok().map(|m| m.len()) == Some(out_sz)
+                    && ok_str.as_deref().map(str::trim) == Some(v[3])
+            };
+            if !valid {
                 return (false, false, false);
             }
             next.insert(v[0].to_owned(), path);
@@ -330,8 +342,46 @@ impl VirtualFs {
         if next.len() != 20 {
             return (false, false, false);
         }
+        // 4. V9 pre-shrunk 3D character/world texture bundles (optional verified overlays)
+        if is_v9 {
+            let tex9_dir = root.join("tex9");
+            if let Ok(entries) = fs::read_dir(&tex9_dir) {
+                for ent in entries.flatten() {
+                    let p = ent.path();
+                    if p.extension().and_then(|e| e.to_str()) != Some("bundle") {
+                        continue;
+                    }
+                    let Some(name) = p.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+                        continue;
+                    };
+                    let Ok(ok_raw) = fs::read_to_string(p.with_extension("bundle.ok")) else {
+                        continue;
+                    };
+                    let mut parts = ok_raw.trim().split(':');
+                    let (Some("v9"), Some(orig_s), Some(out_s), Some(sha), None) = (
+                        parts.next(),
+                        parts.next(),
+                        parts.next(),
+                        parts.next(),
+                        parts.next(),
+                    ) else {
+                        continue;
+                    };
+                    let (Ok(orig_sz), Ok(out_sz)) = (orig_s.parse::<u64>(), out_s.parse::<u64>()) else {
+                        continue;
+                    };
+                    if aa.join(&name).metadata().ok().map(|m| m.len()) == Some(orig_sz)
+                        && p.metadata().ok().map(|m| m.len()) == Some(out_sz)
+                        && sha.len() == 64
+                        && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        next.insert(name, p);
+                    }
+                }
+            }
+        }
         self.world = next;
-        // 4. Optional uncompressed extras (FELD bark bundle)
+        // 5. Optional uncompressed extras (FELD bark bundle)
         self.mount_optional_extras(&root.join("extras"), include_str!("world8_extras.txt"));
         (true, true, true)
     }

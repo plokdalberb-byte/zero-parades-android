@@ -18,16 +18,16 @@ use win32_hle::{Win32Runtime, HOST_TRAMPOLINE_BASE, HOST_TRAMPOLINE_STRIDE};
 
 #[cfg(target_os = "android")]
 const BCN_DECOMPRESS_SPV: &[u8] =
-    include_bytes!("../../vk_bcn_bridge/shaders/spv/bcn_decompress.spv");
+    include_bytes!("../../../android/build/stage/assets/shaders/bcn_decompress.spv");
 #[cfg(target_os = "android")]
 const BCN_R8_SPV: &[u8] =
-    include_bytes!("../../vk_bcn_bridge/shaders/spv/bcn_r8.spv");
+    include_bytes!("../../../android/build/stage/assets/shaders/bcn_r8.spv");
 #[cfg(target_os = "android")]
 const BCN_RG8_SPV: &[u8] =
-    include_bytes!("../../vk_bcn_bridge/shaders/spv/bcn_rg8.spv");
+    include_bytes!("../../../android/build/stage/assets/shaders/bcn_rg8.spv");
 #[cfg(target_os = "android")]
 const BCN_BC6H_SPV: &[u8] =
-    include_bytes!("../../vk_bcn_bridge/shaders/spv/bcn_bc6h.spv");
+    include_bytes!("../../../android/build/stage/assets/shaders/bcn_bc6h.spv");
 
 fn frame_period(fps: i32) -> Option<u64> {
     match fps {
@@ -233,6 +233,7 @@ mod adpf {
 
     static MAIN_TID: AtomicI32 = AtomicI32::new(0);
     static GFX_TID: AtomicI32 = AtomicI32::new(0);
+    static GFX_AUTHORITATIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static ADPF_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     pub fn is_active() -> bool {
@@ -243,11 +244,32 @@ mod adpf {
         MAIN_TID.store(tid, Ordering::Release);
     }
 
-    pub fn register_gfx_tid(tid: i32) {
-        if GFX_TID.load(Ordering::Relaxed) == 0 && tid > 0 {
-            GFX_TID.store(tid, Ordering::Release);
-            // Elevate Unity Vulkan Render Thread and pin to Big cores so it never fights Main on Prime!
-            crate::threads::apply_role(tid as u64, -6, crate::threads::Affinity::Big, "render");
+    pub fn register_gfx_tid(tid: i32, authoritative: bool) {
+        if tid <= 0 {
+            return;
+        }
+        let cur = GFX_TID.load(Ordering::Relaxed);
+        if cur == tid {
+            if authoritative {
+                GFX_AUTHORITATIVE.store(true, Ordering::Release);
+            }
+            return;
+        }
+        if cur != 0 && (!authoritative || GFX_AUTHORITATIVE.load(Ordering::Acquire)) {
+            return;
+        }
+        GFX_TID.store(tid, Ordering::Release);
+        if authoritative {
+            GFX_AUTHORITATIVE.store(true, Ordering::Release);
+        }
+        // Elevate Unity Vulkan Render Thread and pin to Big cores so it never fights Main on Prime!
+        crate::threads::apply_role(tid as u64, -6, crate::threads::Affinity::Big, "render");
+        // If an ADPF session already exists with an earlier non-present submitter TID, refresh it.
+        if authoritative {
+            let mut st = STATE.lock();
+            if !st.session.is_null() {
+                st.included_gfx = false;
+            }
         }
     }
 
@@ -2593,7 +2615,7 @@ impl VulkanThunk {
 
                 "vkQueueSubmit" => {
                     #[cfg(target_os = "android")]
-                    adpf::register_gfx_tid(unsafe { libc::gettid() as i32 });
+                    adpf::register_gfx_tid(unsafe { libc::gettid() as i32 }, false);
                     let t0 = Instant::now();
                     let res = unsafe { self.call_real_slot(slot_id, fn_name, &a) };
                     self.prof_submit_calls.fetch_add(1, Ordering::Relaxed);
@@ -2728,8 +2750,16 @@ impl VulkanThunk {
                             dt
                         };
                         #[cfg(target_os = "android")]
-                        adpf::report_frame_duration_ns(frame_ns.saturating_sub(slept), unsafe { libc::gettid() as i32 },
-                            if capped { period as i64 } else { 16_666_667 }, self.log_fn);
+                        {
+                            let ptid = unsafe { libc::gettid() as i32 };
+                            adpf::register_gfx_tid(ptid, true);
+                            adpf::report_frame_duration_ns(
+                                frame_ns.saturating_sub(slept),
+                                ptid,
+                                if capped { period as i64 } else { 16_666_667 },
+                                self.log_fn,
+                            );
+                        }
                         if (res as i32)==0 {if let Some(t)=self.turbo.get(){t.present(frame_ns,slept);}}
                         let _ = frame_ns;
                         if n <= 5 || (self.profiling() && n % 120 == 0) {
@@ -2739,32 +2769,11 @@ impl VulkanThunk {
                                 let vk_alloc_mb = self.vk_mem_total_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
                                 let vk_slabs = self.vk_mem_allocs.lock().len();
                                 let vk_buf_mb = self.vk_buffers_total_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
-                                let (non_bcn_cnt, non_bcn_mb, non_bcn_top) = {
-                                    let map = self.non_bcn_images.lock();
-                                    let mut tot = 0u64;
-                                    let mut buckets: HashMap<(u32, u32, i32), (u32, u64)> = HashMap::new();
-                                    for &(w, h, fmt, est) in map.values() {
-                                        tot += est;
-                                        let e = buckets.entry((w, h, fmt)).or_insert((0, 0));
-                                        e.0 += 1;
-                                        e.1 += est;
-                                    }
-                                    let mut v: Vec<_> = buckets.into_iter().collect();
-                                    v.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
-                                    let top = v
-                                        .into_iter()
-                                        .take(3)
-                                        .map(|((w, h, fmt), (c, b))| {
-                                            format!("{}x{}f{}x{}={:.0}MB", w, h, fmt, c, b as f64 / 1048576.0)
-                                        })
-                                        .collect::<Vec<_>>()
-                                        .join(",");
-                                    (map.len(), tot as f64 / 1048576.0, top)
-                                };
+                                let non_bcn_cnt = self.non_bcn_images.lock().len();
                                 let (heap_mb, vm_mb) = self.win32.memory_stats_mb();
                                 (self.log_fn)(&format!(
-                                    "[vk-bridge] *** FRAME #{} PRESENTED (FPS={:.1}, {:.1}ms, rc={}) | {} | vkAlloc={:.1}MB ({} slabs) vkBuf={:.1}MB nonBCn={} ({:.1}MB [{}]) | win32Heap={:.0}MB win32Vm={:.0}MB ***",
-                                    n, fps, ms, res as i32, vram, vk_alloc_mb, vk_slabs, vk_buf_mb, non_bcn_cnt, non_bcn_mb, non_bcn_top, heap_mb, vm_mb
+                                    "[vk-bridge] *** FRAME #{} PRESENTED (FPS={:.1}, {:.1}ms, rc={}) | {} | vkAlloc={:.1}MB ({} slabs) vkBuf={:.1}MB nonBCn={} | win32Heap={:.0}MB win32Vm={:.0}MB ***",
+                                    n, fps, ms, res as i32, vram, vk_alloc_mb, vk_slabs, vk_buf_mb, non_bcn_cnt, heap_mb, vm_mb
                                 ));
                             } else {
                                 (self.log_fn)(&format!(
