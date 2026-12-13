@@ -588,6 +588,15 @@ impl SyncSubsystem {
     }
 
     pub fn wait_on_address(&self, addr: u64, compare_addr: u64, size: usize, timeout_ms: u32) -> bool {
+        // Lock-free fast path: skip shard mutex, HashMap mutation, and Arc<(Mutex, Condvar)>
+        // heap allocation whenever the target value already differs or timeout_ms == 0.
+        if !unsafe { Self::address_equals(addr, compare_addr, size) } {
+            return true;
+        }
+        if timeout_ms == 0 {
+            return false;
+        }
+
         let sidx = shard_idx(addr);
         let pair = {
             let mut map = self.addr_waiters[sidx].lock();
@@ -1269,5 +1278,59 @@ impl SyncSubsystem {
 
     pub fn close_handle(&self, handle: u64) -> bool {
         self.objects.write().remove(&handle).is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_on_address_fast_path_and_wakeup() {
+        let sync = Arc::new(SyncSubsystem::new());
+        let word = Arc::new(AtomicU32::new(7));
+        let cmp_diff: u32 = 1;
+        let cmp_same: u32 = 7;
+
+        // Value already differs -> immediate true without touching shard map.
+        assert!(sync.wait_on_address(
+            word.as_ptr() as u64,
+            &cmp_diff as *const u32 as u64,
+            4,
+            u32::MAX,
+        ));
+        assert!(sync.addr_waiters[shard_idx(word.as_ptr() as u64)]
+            .lock()
+            .is_empty());
+
+        // Value matches + timeout 0 -> immediate false without touching shard map.
+        assert!(!sync.wait_on_address(
+            word.as_ptr() as u64,
+            &cmp_same as *const u32 as u64,
+            4,
+            0,
+        ));
+        assert!(sync.addr_waiters[shard_idx(word.as_ptr() as u64)]
+            .lock()
+            .is_empty());
+
+        // Blocking slow path woken by another thread.
+        let sync2 = Arc::clone(&sync);
+        let word2 = Arc::clone(&word);
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            word2.store(9, Ordering::SeqCst);
+            sync2.wake_by_address(word2.as_ptr() as u64, true);
+        });
+        assert!(sync.wait_on_address(
+            word.as_ptr() as u64,
+            &cmp_same as *const u32 as u64,
+            4,
+            1000,
+        ));
+        h.join().unwrap();
+        assert!(sync.addr_waiters[shard_idx(word.as_ptr() as u64)]
+            .lock()
+            .is_empty());
     }
 }

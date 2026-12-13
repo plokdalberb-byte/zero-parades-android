@@ -1049,42 +1049,47 @@ fn execute_guest_loop(rt:&RuntimeState, ctx:&mut GuestContext, entry_rip:u64, st
             continue;
         }
 
-        // 2. Lock-free L1 + FxHash L2 lookup, fallback to Lazy JIT compile
+        // 2. Lock-free L1 + FxHash L2 lookup, fallback to lazy AOT/disk then Lazy JIT (with pure-leaf inlining)
         let fn_ptr = if let Some(p) = rt.jit.lookup(cur_rip) {
             p
         } else {
-            let code_opt = rt.modules.lock().code_slice_for_va(cur_rip);
-            let Some(bytes) = code_opt else {
-                android_log(&format!(
-                    "[exec] UNMAPPED guest RIP=0x{:X} (RSP=0x{:X}, RAX=0x{:X}, RCX=0x{:X})",
-                    cur_rip, ctx.regs[4], ctx.regs[0], ctx.regs[1]
-                ));
-                *rt.status_line.lock() = format!("Fault: unmapped RIP 0x{:X}", cur_rip);
-                rt.process_exited.store(true, Ordering::SeqCst);
-                return SENTINEL_RET;
-            };
             let start = std::time::Instant::now();
-            let mut from_pc=false;
+            let from_pc = std::cell::Cell::new(false);
             let mut promoted: Option<Vec<u8>> = None;
-            let result = rt.jit.resolve_cold(cur_rip, &bytes,|| {
-                if let Some(code)=rt.lazy_aot.as_ref().and_then(|a|a.fetch(cur_rip)){
-                    from_pc=true;return Some(code);
-                }
-                if let Some(code)=rt.disk.as_ref().and_then(|d|d.fetch(cur_rip)){
-                    from_pc=true;return Some(code);
-                }
-                let code=rt.world_code.as_ref()?.fetch(cur_rip,bytes.len())?;
-                from_pc=true;
-                promoted = Some(code.clone());
-                Some(code)
-            });
-            if result.is_ok() {
+            let result = rt.jit.resolve_cold_lazy(
+                cur_rip,
+                || {
+                    if let Some(code) = rt.lazy_aot.as_ref().and_then(|a| a.fetch(cur_rip)) {
+                        from_pc.set(true);
+                        return Some(code);
+                    }
+                    if let Some(code) = rt.disk.as_ref().and_then(|d| d.fetch(cur_rip)) {
+                        from_pc.set(true);
+                        return Some(code);
+                    }
+                    None
+                },
+                || rt.modules.lock().code_slice_for_va(cur_rip),
+                |span| {
+                    let code = rt.world_code.as_ref()?.fetch(cur_rip, span)?;
+                    from_pc.set(true);
+                    promoted = Some(code.clone());
+                    Some(code)
+                },
+                |callee_va| {
+                    rt.modules
+                        .lock()
+                        .code_slice_for_va(callee_va)
+                        .map(std::borrow::Cow::Owned)
+                },
+            );
+            if matches!(result, Ok(Some(_))) {
                 if let Some(code) = promoted {
                     rt.jit.queue_disk_cache_promotion(cur_rip, code);
                 }
             }
             let ns = start.elapsed().as_nanos() as u64;
-            if from_pc {
+            if from_pc.get() {
                 rt.world.adaptive.cold(ns);
             } else {
                 rt.jit_ns.fetch_add(ns, Ordering::Relaxed);
@@ -1092,7 +1097,16 @@ fn execute_guest_loop(rt:&RuntimeState, ctx:&mut GuestContext, entry_rip:u64, st
                 rt.jit_max_ns.fetch_max(ns, Ordering::Relaxed);
             }
             match result {
-                Ok(p) => p,
+                Ok(Some(p)) => p,
+                Ok(None) => {
+                    android_log(&format!(
+                        "[exec] UNMAPPED guest RIP=0x{:X} (RSP=0x{:X}, RAX=0x{:X}, RCX=0x{:X})",
+                        cur_rip, ctx.regs[4], ctx.regs[0], ctx.regs[1]
+                    ));
+                    *rt.status_line.lock() = format!("Fault: unmapped RIP 0x{:X}", cur_rip);
+                    rt.process_exited.store(true, Ordering::SeqCst);
+                    return SENTINEL_RET;
+                }
                 Err(e) => {
                     android_log(&format!("[jit] compile error at 0x{:X}: {}", cur_rip, e));
                     rt.process_exited.store(true, Ordering::SeqCst);
@@ -1266,6 +1280,7 @@ fn log_self_smaps_profile(rt: &RuntimeState) -> Option<String> {
     let (mut oa_rss, mut oa_sw) = (0u64, 0u64);
     let (mut fi_rss, mut fi_sw) = (0u64, 0u64);
     let mut top_va: Vec<(u64, u64, u64, u64, u64)> = Vec::new(); // (tot_kb, rss_kb, sw_kb, size_kb, caller_va)
+    let mut va_by_caller: HashMap<u64, (u64, u64, u32)> = HashMap::new(); // caller_va -> (rss_kb, sw_kb, vma_count)
     let mut top_oa: Vec<(u64, u64, u64, String)> = Vec::new();
 
     let mut cur_start = 0u64;
@@ -1293,6 +1308,10 @@ fn log_self_smaps_profile(rt: &RuntimeState) -> Option<String> {
             va_rss += rss;
             va_sw += sw;
             va_cnt += 1;
+            let entry = va_by_caller.entry(caller_va).or_insert((0, 0, 0));
+            entry.0 += rss;
+            entry.1 += sw;
+            entry.2 += 1;
             if rss + sw >= 16384 {
                 top_va.push((rss + sw, rss, sw, (end - start) / 1024, caller_va));
             }
@@ -1368,13 +1387,32 @@ fn log_self_smaps_profile(rt: &RuntimeState) -> Option<String> {
         .collect::<Vec<_>>()
         .join(",");
 
+    let mut caller_totals: Vec<(u64, u64, u64, u32, u64)> = va_by_caller
+        .into_iter()
+        .map(|(caller, (r, s, cnt))| (r + s, r, s, cnt, caller))
+        .collect();
+    caller_totals.sort_by(|a, b| b.0.cmp(&a.0));
+    let va_callers_str = caller_totals
+        .into_iter()
+        .take(5)
+        .map(|(_, r, s, cnt, caller)| {
+            let who = if caller != 0 {
+                describe_va(rt, caller)
+            } else {
+                "unknown".to_string()
+            };
+            format!("{}={}+{}sw({})", who, r / 1024, s / 1024, cnt)
+        })
+        .collect::<Vec<_>>()
+        .join(",");
     let vk_alloc_mb = rt.vk_thunk.vk_mem_total_bytes.load(Ordering::Relaxed) / (1024 * 1024);
     let (win32_heap_mb, win32_vm_mb) = rt.win32.memory_stats_mb();
+    let (vm_dec_mb, vm_rst_mb, vm_rel_mb) = rt.win32.vm_reclaim_stats_mb();
     let msg = format!(
-        "[mem-prof] smaps(RSS+Swap MB): PE={}+{} | Arena={}+{} (used={}M) | VirtAlloc={}+{} ({} VMAs [{}]) | Scudo={}+{} | OtherAnon={}+{} [{}] | File={}+{} | vkAlloc={}M win32Heap={:.0}M win32Vm={:.0}M",
+        "[mem-prof] smaps(RSS+Swap MB): PE={}+{} | Arena={}+{} (used={}M) | VirtAlloc={}+{} ({} VMAs [{}] byCaller=[{}] reclaim={:.0}/{:.0}/{:.0}M) | Scudo={}+{} | OtherAnon={}+{} [{}] | File={}+{} | vkAlloc={}M win32Heap={:.0}M win32Vm={:.0}M",
         pe_rss / 1024, pe_sw / 1024,
         ar_rss / 1024, ar_sw / 1024, arena_used / (1024 * 1024),
-        va_rss / 1024, va_sw / 1024, va_cnt, va_top_str,
+        va_rss / 1024, va_sw / 1024, va_cnt, va_top_str, va_callers_str, vm_dec_mb, vm_rst_mb, vm_rel_mb,
         sc_rss / 1024, sc_sw / 1024,
         oa_rss / 1024, oa_sw / 1024, oa_top_str,
         fi_rss / 1024, fi_sw / 1024,
@@ -1672,7 +1710,7 @@ fn initialize_tuned(
         .map_err(|e| e.to_string())?;
 
     // Compute deterministic signature from loaded core modules + exact bases so disk cache auto-invalidates on changes
-    let mut disk_cache_sig: u64 = 0x5A50_4A49_5435_0001;
+    let mut disk_cache_sig: u64 = 0x5A50_4A49_5436_0001;
     for m in &modules.modules {
         disk_cache_sig = disk_cache_sig
             .wrapping_mul(0x0000_0100_0000_01B3)
@@ -1938,7 +1976,10 @@ fn initialize_tuned(
         disk_cache_path,
         disk_cache_sig,
         world,
-        threads:threads::Threads::new(flags&2!=0),
+        threads: {
+            threads::set_pinning_enabled(flags & 2 != 0);
+            threads::Threads::new(true)
+        },
         next_guest_tid: AtomicU32::new(2),
         thread_gates: Mutex::new(HashMap::new()),
     });

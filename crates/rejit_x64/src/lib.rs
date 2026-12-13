@@ -2,6 +2,7 @@ pub mod aot;
 pub mod context;
 pub mod lower;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -116,6 +117,12 @@ impl JitEngine {
     /// Returns `(base, used_bytes)` for every populated `ExecArena` chunk (for async ZRAM pre-faulting).
     pub fn arena_used_ranges(&self) -> Vec<(u64, usize)> {
         self.arena.lock().used_chunk_ranges()
+    }
+
+    /// Returns true if `guest_va` is excluded from L1 direct BLR chaining / leaf inlining.
+    #[inline]
+    pub fn is_excluded_from_l1(&self, guest_va: u64) -> bool {
+        self.no_l1_addrs.read().contains(&guest_va)
     }
 
     /// Marks a guest VA so it is excluded from direct L1 BLR chaining (always hits runtime dispatcher).
@@ -300,20 +307,39 @@ impl JitEngine {
     /// Fetch PC code only on an L2 miss, inside the existing per-address gate.
     /// A failed fetch has exactly the same runtime fallback as an absent pack.
     pub fn resolve_cold(&self, guest_va:u64, guest_bytes:&[u8], fetch:impl FnOnce()->Option<Vec<u8>>)->Result<CompiledFnPtr,String>{
+        self.resolve_cold_with_inliner(guest_va, guest_bytes, fetch, |_| None)
+    }
+
+    /// Cold resolver with optional pure-leaf inlining (never inlines L1-excluded hook targets).
+    pub fn resolve_cold_with_inliner<'a>(
+        &self,
+        guest_va: u64,
+        guest_bytes: &[u8],
+        fetch: impl FnOnce() -> Option<Vec<u8>>,
+        mut resolve_callee: impl FnMut(u64) -> Option<Cow<'a, [u8]>>,
+    ) -> Result<CompiledFnPtr, String> {
         if let Some(ptr) = self.lookup(guest_va) {
             return Ok(ptr);
         }
         // Never hold the registry lock during compilation or while waiting on another VA.
         let gate = self.compiling.lock().entry(guest_va).or_default().clone();
         let guard = gate.lock();
-        let result = if let Some(ptr)=self.lookup(guest_va) {
+        let result = if let Some(ptr) = self.lookup(guest_va) {
             Ok(ptr)
-        } else if let Some(code)=fetch().filter(|v|!v.is_empty()) {
-            let result=self.register_native_stub(guest_va,&code);
-            if result.is_ok() {self.aot_loaded_count.fetch_add(1,Ordering::Relaxed);}
+        } else if let Some(code) = fetch().filter(|v| !v.is_empty()) {
+            let result = self.register_native_stub(guest_va, &code);
+            if result.is_ok() {
+                self.aot_loaded_count.fetch_add(1, Ordering::Relaxed);
+            }
             result
         } else {
-            self.compile_once(guest_va, guest_bytes)
+            self.compile_once_with_inliner(guest_va, guest_bytes, |va| {
+                if self.is_excluded_from_l1(va) {
+                    None
+                } else {
+                    resolve_callee(va)
+                }
+            })
         };
         drop(guard);
         let mut registry = self.compiling.lock();
@@ -323,11 +349,70 @@ impl JitEngine {
         result
     }
 
-    fn compile_once(&self, guest_va: u64, guest_bytes: &[u8]) -> Result<CompiledFnPtr, String> {
-        if let Some(ptr) = self.lookup(guest_va) { return Ok(ptr); }
+    /// Cold resolver that checks AOT/disk caches BEFORE copying guest x86-64 bytes from PE memory,
+    /// avoiding module lock contention and temporary `Vec` copies on every lazy AOT / disk cache hit.
+    /// Returns `Ok(None)` only when `load_guest_bytes()` reports the VA is unmapped.
+    pub fn resolve_cold_lazy<'a>(
+        &self,
+        guest_va: u64,
+        fetch_fast: impl FnOnce() -> Option<Vec<u8>>,
+        load_guest_bytes: impl FnOnce() -> Option<Vec<u8>>,
+        fetch_with_span: impl FnOnce(usize) -> Option<Vec<u8>>,
+        mut resolve_callee: impl FnMut(u64) -> Option<Cow<'a, [u8]>>,
+    ) -> Result<Option<CompiledFnPtr>, String> {
+        if let Some(ptr) = self.lookup(guest_va) {
+            return Ok(Some(ptr));
+        }
+        let gate = self.compiling.lock().entry(guest_va).or_default().clone();
+        let guard = gate.lock();
+        let result = if let Some(ptr) = self.lookup(guest_va) {
+            Ok(Some(ptr))
+        } else if let Some(code) = fetch_fast().filter(|v| !v.is_empty()) {
+            let res = self.register_native_stub(guest_va, &code);
+            if res.is_ok() {
+                self.aot_loaded_count.fetch_add(1, Ordering::Relaxed);
+            }
+            res.map(Some)
+        } else if let Some(bytes) = load_guest_bytes() {
+            if let Some(code) = fetch_with_span(bytes.len()).filter(|v| !v.is_empty()) {
+                let res = self.register_native_stub(guest_va, &code);
+                if res.is_ok() {
+                    self.aot_loaded_count.fetch_add(1, Ordering::Relaxed);
+                }
+                res.map(Some)
+            } else {
+                self.compile_once_with_inliner(guest_va, &bytes, |va| {
+                    if self.is_excluded_from_l1(va) {
+                        None
+                    } else {
+                        resolve_callee(va)
+                    }
+                })
+                .map(Some)
+            }
+        } else {
+            Ok(None)
+        };
+        drop(guard);
+        let mut registry = self.compiling.lock();
+        if std::sync::Arc::strong_count(&gate) == 2 {
+            registry.remove(&guest_va);
+        }
+        result
+    }
+
+    fn compile_once_with_inliner<'a>(
+        &self,
+        guest_va: u64,
+        guest_bytes: &[u8],
+        resolve_callee: impl FnMut(u64) -> Option<Cow<'a, [u8]>>,
+    ) -> Result<CompiledFnPtr, String> {
+        if let Some(ptr) = self.lookup(guest_va) {
+            return Ok(ptr);
+        }
         let compiled = self
             .translator
-            .compile_function(guest_va, lower::leaf_extent(guest_bytes))
+            .compile_function_with_inliner(guest_va, lower::leaf_extent(guest_bytes), resolve_callee)
             .map_err(|e| e.to_string())?;
         let mut cache = self.code_cache.write();
         if let Some(&ptr) = cache.get(&guest_va) {
@@ -1254,6 +1339,140 @@ mod tests {
         assert_eq!(ctx.regs[0], 42, "Indirect jmp rcx must chain via L1 to callee");
         assert_eq!(ctx.exit_reason, ExitReason::Return as u32);
         assert_eq!(ctx.tail_depth, 0);
+    }
+
+    #[test]
+    fn leaf_inlining_matches_non_inlined_and_rejects_unsafe_leaves() {
+        let tr = Translator::new(TargetArch::HostNative).unwrap();
+
+        // 1) Pure leaf helper at 0x20_0009_1000:
+        //    lea eax, [rcx + rdx*2 + 5] ; 67/8D 44 51 05 -> 8D 44 51 05
+        //    addss xmm0, xmm1           ; F3 0F 58 C1
+        //    ret                        ; C3
+        let leaf_va: u64 = 0x20_0009_1000;
+        let leaf_bytes: &[u8] = &[0x8D, 0x44, 0x51, 0x05, 0xF3, 0x0F, 0x58, 0xC1, 0xC3];
+
+        // 2) Pure empty `ret` stub at 0x20_0009_1100:
+        let noop_va: u64 = 0x20_0009_1100;
+        let noop_bytes: &[u8] = &[0xC3];
+
+        // 3) Unsafe leaves that MUST be rejected:
+        //    - touches RSP (`mov rax, [rsp+8]; ret`)
+        assert!(lower::extract_inlinable_leaf(0x1000, &[0x48, 0x8B, 0x44, 0x24, 0x08, 0xC3]).is_none());
+        //    - contains conditional branch (`test rcx, rcx; je +2; xor eax, eax; ret`)
+        assert!(lower::extract_inlinable_leaf(0x1000, &[0x48, 0x85, 0xC9, 0x74, 0x02, 0x31, 0xC0, 0xC3]).is_none());
+        //    - contains LOCK prefix (`lock add dword ptr [rcx], 1; ret`)
+        assert!(lower::extract_inlinable_leaf(0x1000, &[0xF0, 0x83, 0x01, 0x01, 0xC3]).is_none());
+        //    - contains trapping integer `div ecx; ret`
+        assert!(lower::extract_inlinable_leaf(0x1000, &[0xF7, 0xF1, 0xC3]).is_none());
+        //    - > 12 instructions before ret
+        let mut long_leaf = vec![0x90u8; 13];
+        long_leaf.push(0xC3);
+        assert!(lower::extract_inlinable_leaf(0x1000, &long_leaf).is_none());
+
+        // Caller at 0x20_0009_0000:
+        //   0x00: test r8d, r8d           (45 85 C0)
+        //   0x03: je +5 -> 0x0A           (74 05)
+        //   0x05: call noop_va            (E8 <rel32>)  -- branch fallthrough leader!
+        //   0x0A: call leaf_va            (E8 <rel32>)  -- branch target leader!
+        //   0x0F: mov ecx, eax            (89 C1)
+        //   0x11: call leaf_va            (E8 <rel32>)  -- second inline of same callee!
+        //   0x16: ret                     (C3)
+        let caller_va: u64 = 0x20_0009_0000;
+        let rel_noop = (noop_va as i64 - (caller_va + 0x0A) as i64) as i32;
+        let rel_leaf1 = (leaf_va as i64 - (caller_va + 0x0F) as i64) as i32;
+        let rel_leaf2 = (leaf_va as i64 - (caller_va + 0x16) as i64) as i32;
+        let mut caller_bytes = Vec::new();
+        caller_bytes.extend_from_slice(&[0x45, 0x85, 0xC0, 0x74, 0x05]);
+        caller_bytes.push(0xE8);
+        caller_bytes.extend_from_slice(&rel_noop.to_le_bytes());
+        caller_bytes.push(0xE8);
+        caller_bytes.extend_from_slice(&rel_leaf1.to_le_bytes());
+        caller_bytes.extend_from_slice(&[0x89, 0xC1]);
+        caller_bytes.push(0xE8);
+        caller_bytes.extend_from_slice(&rel_leaf2.to_le_bytes());
+        caller_bytes.push(0xC3);
+
+        // Compile WITH leaf inlining: all 3 calls inline cleanly (zero L1 calls needed at runtime!).
+        let cf_inlined = tr
+            .compile_function_with_inliner(caller_va, &caller_bytes, |va| {
+                if va == leaf_va {
+                    Some(Cow::Borrowed(leaf_bytes))
+                } else if va == noop_va {
+                    Some(Cow::Borrowed(noop_bytes))
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(cf_inlined.inlined_calls, 3);
+        assert!(cf_inlined.unsupported_opcodes.is_empty());
+
+        // Execute inlined caller via JitEngine WITHOUT ever compiling leaf_va or noop_va —
+        // proves 100% of calls were elided and verifies exact integer + SSE results!
+        let eng_inlined = JitEngine::new(TargetArch::HostNative, 0x100000).unwrap();
+        let f_inlined = eng_inlined
+            .register_native_stub(caller_va, &cf_inlined.code)
+            .unwrap();
+
+        // Also execute non-inlined baseline via JitEngine with L1 chaining to leaf_va & noop_va.
+        let eng_base = JitEngine::new(TargetArch::HostNative, 0x100000).unwrap();
+        let _ = eng_base.get_or_compile(leaf_va, leaf_bytes).unwrap();
+        let _ = eng_base.get_or_compile(noop_va, noop_bytes).unwrap();
+        let f_base = eng_base.get_or_compile(caller_va, &caller_bytes).unwrap();
+
+        for r8 in [0u64, 1u64] {
+            let mut stack1 = [0u64; 32];
+            let mut stack2 = [0u64; 32];
+            stack1[28] = 0xDEAD_9001;
+            stack2[28] = 0xDEAD_9001;
+            let mut ctx1 = GuestContext::new(&DEFAULT_CALLBACKS);
+            let mut ctx2 = GuestContext::new(&DEFAULT_CALLBACKS);
+            ctx1.l1_code_cache = eng_inlined.l1_ptr();
+            ctx2.l1_code_cache = eng_base.l1_ptr();
+            ctx1.regs[4] = unsafe { stack1.as_mut_ptr().add(28) } as u64;
+            ctx2.regs[4] = unsafe { stack2.as_mut_ptr().add(28) } as u64;
+            ctx1.regs[1] = 10; // rcx
+            ctx2.regs[1] = 10;
+            ctx1.regs[2] = 7;  // rdx -> 1st call: 10 + 14 + 5 = 29; 2nd call: 29 + 14 + 5 = 48
+            ctx2.regs[2] = 7;
+            ctx1.regs[8] = r8;
+            ctx2.regs[8] = r8;
+            ctx1.xmm[0] = [1.5f32.to_bits() as u64, 0];
+            ctx2.xmm[0] = [1.5f32.to_bits() as u64, 0];
+            ctx1.xmm[1] = [2.25f32.to_bits() as u64, 0];
+            ctx2.xmm[1] = [2.25f32.to_bits() as u64, 0];
+
+            assert_eq!(f_inlined(&mut ctx1), 0xDEAD_9001);
+            assert_eq!(f_base(&mut ctx2), 0xDEAD_9001);
+            assert_eq!(ctx1.regs[0], 48);
+            assert_eq!(ctx1.regs[0], ctx2.regs[0]);
+            assert_eq!(ctx1.regs[1], ctx2.regs[1]);
+            assert_eq!(ctx1.xmm[0][0] as u32, (6.0f32).to_bits());
+            assert_eq!(ctx1.xmm[0], ctx2.xmm[0]);
+            assert_eq!(ctx1.regs[4], unsafe { stack1.as_mut_ptr().add(29) } as u64);
+        }
+
+        // Verify L1-excluded target is NEVER inlined by JitEngine::resolve_cold_with_inliner.
+        let eng_excl = JitEngine::new(TargetArch::HostNative, 0x100000).unwrap();
+        eng_excl.exclude_from_l1(leaf_va);
+        let mut saw_leaf = false;
+        let _ = eng_excl
+            .resolve_cold_with_inliner(
+                caller_va,
+                &caller_bytes,
+                || None,
+                |va| {
+                    if va == leaf_va {
+                        saw_leaf = true;
+                        Some(Cow::Borrowed(leaf_bytes))
+                    } else {
+                        None
+                    }
+                },
+            )
+            .unwrap();
+        assert!(!saw_leaf, "L1-excluded VA must never be resolved for leaf inlining");
     }
 }
 

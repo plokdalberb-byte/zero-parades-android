@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -51,7 +52,231 @@ pub struct CompiledFunction {
     pub guest_size: u32,
     pub code: Vec<u8>,
     pub instruction_count: usize,
+    pub inlined_calls: usize,
     pub unsupported_opcodes: Vec<Mnemonic>,
+}
+
+const MAX_INLINE_LEAF_INSNS: usize = 12;
+const MAX_INLINE_BUDGET_PER_FUNC: usize = 64;
+
+#[inline]
+fn is_rsp_reg(reg: Register) -> bool {
+    matches!(reg, Register::RSP | Register::ESP | Register::SP | Register::SPL)
+}
+
+#[inline]
+fn is_supported_inline_reg(reg: Register) -> bool {
+    reg == Register::None
+        || reg == Register::RIP
+        || Lowerer::gpr_slot(reg).is_some()
+        || Lowerer::xmm_slot(reg).is_some()
+}
+
+#[inline]
+fn is_pure_inlinable_mnemonic(m: Mnemonic) -> bool {
+    use Mnemonic::*;
+    matches!(
+        m,
+        Nop | Mov
+            | Movsx
+            | Movsxd
+            | Movzx
+            | Lea
+            | Cmove
+            | Cmovne
+            | Cmova
+            | Cmovae
+            | Cmovb
+            | Cmovbe
+            | Cmovg
+            | Cmovge
+            | Cmovl
+            | Cmovle
+            | Cmovs
+            | Cmovns
+            | Cmovo
+            | Cmovno
+            | Cmovp
+            | Cmovnp
+            | Sete
+            | Setne
+            | Seta
+            | Setae
+            | Setb
+            | Setbe
+            | Setg
+            | Setge
+            | Setl
+            | Setle
+            | Sets
+            | Setns
+            | Seto
+            | Setno
+            | Setp
+            | Setnp
+            | Bswap
+            | Cwde
+            | Cdqe
+            | Cdq
+            | Cqo
+            | Add
+            | Sub
+            | Adc
+            | Sbb
+            | Inc
+            | Dec
+            | Neg
+            | Not
+            | And
+            | Or
+            | Xor
+            | Test
+            | Cmp
+            | Shl
+            | Shr
+            | Sar
+            | Rol
+            | Ror
+            | Imul
+            | Bsf
+            | Bsr
+            | Tzcnt
+            | Lzcnt
+            | Popcnt
+            | Movss
+            | Movsd
+            | Movaps
+            | Movups
+            | Movapd
+            | Movupd
+            | Movdqa
+            | Movdqu
+            | Movd
+            | Movq
+            | Addss
+            | Addsd
+            | Addps
+            | Addpd
+            | Subss
+            | Subsd
+            | Subps
+            | Subpd
+            | Mulss
+            | Mulsd
+            | Mulps
+            | Mulpd
+            | Divss
+            | Divsd
+            | Divps
+            | Divpd
+            | Sqrtss
+            | Sqrtsd
+            | Minss
+            | Minsd
+            | Minps
+            | Minpd
+            | Maxss
+            | Maxsd
+            | Maxps
+            | Maxpd
+            | Xorps
+            | Xorpd
+            | Pxor
+            | Andps
+            | Andpd
+            | Pand
+            | Andnps
+            | Andnpd
+            | Pandn
+            | Orps
+            | Orpd
+            | Por
+            | Shufps
+            | Pshufd
+            | Unpcklps
+            | Unpckhps
+            | Movlhps
+            | Movhlps
+            | Cvtss2sd
+            | Cvtsd2ss
+            | Cvtsi2ss
+            | Cvtsi2sd
+            | Cvtss2si
+            | Cvtsd2si
+            | Cvttss2si
+            | Cvttsd2si
+            | Ucomiss
+            | Ucomisd
+            | Comiss
+            | Comisd
+    )
+}
+
+/// Validates and decodes a pure straight-line leaf function (`<= 12` instructions + bare `ret`)
+/// with zero `RSP` references, zero atomics/locks, zero branches/calls, and 100% natively lowered
+/// non-trapping opcodes so eliding the `CALL`/`RET` frame is semantically exact.
+pub fn extract_inlinable_leaf(target_va: u64, bytes: &[u8]) -> Option<Vec<Instruction>> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let slice = &bytes[..bytes.len().min(128)];
+    let mut dec = Decoder::with_ip(64, slice, target_va, DecoderOptions::NONE);
+    let mut body = Vec::with_capacity(MAX_INLINE_LEAF_INSNS);
+    while dec.can_decode() {
+        let ins = dec.decode();
+        if ins.is_invalid() {
+            return None;
+        }
+        if ins.mnemonic() == Mnemonic::Ret && ins.op_count() == 0 {
+            return Some(body);
+        }
+        if body.len() >= MAX_INLINE_LEAF_INSNS {
+            return None;
+        }
+        if ins.flow_control() != FlowControl::Next
+            || ins.has_lock_prefix()
+            || ins.has_rep_prefix()
+            || ins.has_repne_prefix()
+            || ins.has_xacquire_prefix()
+            || ins.has_xrelease_prefix()
+            || ins.segment_prefix() != Register::None
+            || !is_pure_inlinable_mnemonic(ins.mnemonic())
+        {
+            return None;
+        }
+        for op_idx in 0..ins.op_count() {
+            match ins.op_kind(op_idx) {
+                OpKind::Register => {
+                    let r = ins.op_register(op_idx);
+                    if is_rsp_reg(r) || !is_supported_inline_reg(r) {
+                        return None;
+                    }
+                }
+                OpKind::Memory => {
+                    let base = ins.memory_base();
+                    let idx = ins.memory_index();
+                    if is_rsp_reg(base)
+                        || is_rsp_reg(idx)
+                        || !is_supported_inline_reg(base)
+                        || !is_supported_inline_reg(idx)
+                    {
+                        return None;
+                    }
+                }
+                OpKind::Immediate8
+                | OpKind::Immediate16
+                | OpKind::Immediate32
+                | OpKind::Immediate64
+                | OpKind::Immediate8to16
+                | OpKind::Immediate8to32
+                | OpKind::Immediate8to64
+                | OpKind::Immediate32to64 => {}
+                _ => return None,
+            }
+        }
+        body.push(ins);
+    }
+    None
 }
 
 pub struct Translator {
@@ -139,6 +364,20 @@ impl Translator {
         guest_va: u64,
         bytes: &[u8],
     ) -> Result<CompiledFunction, LowerError> {
+        self.compile_function_with_inliner(guest_va, bytes, |_| None)
+    }
+
+    /// Like `compile_function`, additionally inlining short pure straight-line leaf callees
+    /// (`<= 12` instructions, zero `RSP` references, non-trapping) resolved via `resolve_callee`.
+    pub fn compile_function_with_inliner<'a, F>(
+        &self,
+        guest_va: u64,
+        bytes: &[u8],
+        mut resolve_callee: F,
+    ) -> Result<CompiledFunction, LowerError>
+    where
+        F: FnMut(u64) -> Option<Cow<'a, [u8]>>,
+    {
         if bytes.is_empty() {
             return Err(LowerError::EmptyFunction(guest_va));
         }
@@ -147,7 +386,7 @@ impl Translator {
 
         // Pass 1: Decode instructions and discover intra-function CFG basic block leaders.
         let mut decoder = Decoder::with_ip(64, bytes, guest_va, DecoderOptions::NONE);
-        let mut instrs: Vec<Instruction> = Vec::with_capacity(bytes.len() / 3 + 4);
+        let mut raw_instrs: Vec<Instruction> = Vec::with_capacity(bytes.len() / 3 + 4);
         let mut leaders: BTreeSet<u64> = BTreeSet::new();
         leaders.insert(guest_va);
 
@@ -177,18 +416,66 @@ impl Translator {
                 }
                 _ => {}
             }
-            instrs.push(ins);
+            raw_instrs.push(ins);
         }
 
-        if instrs.is_empty() {
+        if raw_instrs.is_empty() {
             return Err(LowerError::EmptyFunction(guest_va));
         }
 
-        let valid_ips: HashSet<u64> = instrs.iter().map(|i| i.ip()).collect();
+        let caller_end_ip = raw_instrs.last().map(|i| i.next_ip()).unwrap_or(func_end);
+        let valid_ips: HashSet<u64> = raw_instrs.iter().map(|i| i.ip()).collect();
         leaders.retain(|ip| valid_ips.contains(ip));
 
+        // Pass 1.25: Inline short pure straight-line leaf calls before CFG liveness & SSA promotion
+        // so callers skip GuestContext spill/reload, push/pop ret_ip, and L1 BLR dispatch overhead.
+        let mut instrs: Vec<Instruction> = Vec::with_capacity(raw_instrs.len());
+        let mut block_leader_ip: Vec<Option<u64>> = Vec::with_capacity(raw_instrs.len());
+        let mut inlined_calls = 0usize;
+        let mut inline_budget = MAX_INLINE_BUDGET_PER_FUNC;
+
+        for ins in raw_instrs {
+            let call_ip = ins.ip();
+            let is_leader = leaders.contains(&call_ip);
+            if inline_budget > 0
+                && ins.mnemonic() == Mnemonic::Call
+                && ins.op0_kind() == OpKind::NearBranch64
+            {
+                let target = ins.near_branch_target();
+                if target != guest_va {
+                    if let Some(callee_bytes) = resolve_callee(target) {
+                        if let Some(body) = extract_inlinable_leaf(target, callee_bytes.as_ref()) {
+                            let cost = body.len().max(1);
+                            if cost <= inline_budget {
+                                inline_budget -= cost;
+                                inlined_calls += 1;
+                                if body.is_empty() {
+                                    // Pure `ret` stub: preserve basic-block attachment with a Nop.
+                                    let nop = Decoder::with_ip(64, &[0x90], call_ip, DecoderOptions::NONE).decode();
+                                    instrs.push(nop);
+                                    block_leader_ip.push(is_leader.then_some(call_ip));
+                                } else {
+                                    for (k, leaf_ins) in body.into_iter().enumerate() {
+                                        instrs.push(leaf_ins);
+                                        block_leader_ip.push(if k == 0 && is_leader {
+                                            Some(call_ip)
+                                        } else {
+                                            None
+                                        });
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            instrs.push(ins);
+            block_leader_ip.push(is_leader.then_some(call_ip));
+        }
+
         // Pass 1.5: Register touch masks & CFG backward flag liveness.
-        let analysis = analyze_function(&instrs, &leaders, guest_va, func_end);
+        let analysis = analyze_function(&instrs, &block_leader_ip, guest_va, func_end);
 
         // Build Cranelift function: extern "C" fn(ctx: *mut GuestContext) -> u64
         let mut ctx = Context::new();
@@ -309,14 +596,15 @@ impl Translator {
             let mut idx = 0usize;
             while idx < instrs.len() {
                 let ins = &instrs[idx];
-                let ip = ins.ip();
                 if idx > 0 {
-                    if let Some(&blk) = lowerer.block_map.get(&ip) {
-                        if !lowerer.terminated {
-                            lowerer.builder.ins().jump(blk, &[]);
+                    if let Some(leader_ip) = block_leader_ip[idx] {
+                        if let Some(&blk) = lowerer.block_map.get(&leader_ip) {
+                            if !lowerer.terminated {
+                                lowerer.builder.ins().jump(blk, &[]);
+                            }
+                            lowerer.builder.switch_to_block(blk);
+                            lowerer.terminated = false;
                         }
-                        lowerer.builder.switch_to_block(blk);
-                        lowerer.terminated = false;
                     }
                 }
                 if lowerer.terminated {
@@ -328,7 +616,7 @@ impl Translator {
                 // in the same basic block when flags are dead after the consumer!
                 if idx + 1 < instrs.len() {
                     let next_ins = &instrs[idx + 1];
-                    if !lowerer.block_map.contains_key(&next_ins.ip())
+                    if block_leader_ip[idx + 1].is_none()
                         && analysis.live_after[idx + 1] == 0
                     {
                         lowerer.cur_gpr_dirty_before = analysis.gpr_dirty_before[idx + 1];
@@ -356,10 +644,9 @@ impl Translator {
             }
 
             if !lowerer.terminated {
-                let end_ip = instrs.last().map(|i| i.next_ip()).unwrap_or(func_end);
                 lowerer.cur_gpr_dirty_after = analysis.gpr_dirty_after.last().copied().unwrap_or(0);
                 lowerer.cur_xmm_dirty_after = analysis.xmm_dirty_after.last().copied().unwrap_or(0);
-                lowerer.emit_tail_jump_external(end_ip);
+                lowerer.emit_tail_jump_external(caller_end_ip);
             }
 
             builder.seal_all_blocks();
@@ -376,6 +663,7 @@ impl Translator {
             guest_size: bytes.len() as u32,
             code: compiled.code_buffer().to_vec(),
             instruction_count: instrs.len(),
+            inlined_calls,
             unsupported_opcodes,
         })
     }
@@ -850,7 +1138,7 @@ fn ins_flag_effects(ins: &Instruction) -> (u8, u8) {
 
 fn analyze_function(
     instrs: &[Instruction],
-    leaders: &BTreeSet<u64>,
+    block_leader_ip: &[Option<u64>],
     guest_va: u64,
     func_end: u64,
 ) -> FuncAnalysis {
@@ -877,13 +1165,15 @@ fn analyze_function(
     }
 
     // Partition into basic blocks for exact forward dirty + backward flag/GPR/XMM liveness
-    let mut blk_starts: Vec<usize> = Vec::with_capacity(leaders.len());
-    let mut ip_to_blk: HashMap<u64, usize> = HashMap::with_capacity(leaders.len());
-    for (idx, ins) in instrs.iter().enumerate() {
-        if idx == 0 || leaders.contains(&ins.ip()) {
+    let mut blk_starts: Vec<usize> = Vec::with_capacity(16);
+    let mut ip_to_blk: HashMap<u64, usize> = HashMap::with_capacity(16);
+    for (idx, leader_opt) in block_leader_ip.iter().enumerate() {
+        if idx == 0 || leader_opt.is_some() {
             let b = blk_starts.len();
             blk_starts.push(idx);
-            ip_to_blk.insert(ins.ip(), b);
+            if let Some(ip) = *leader_opt {
+                ip_to_blk.insert(ip, b);
+            }
         }
     }
     let nb = blk_starts.len();

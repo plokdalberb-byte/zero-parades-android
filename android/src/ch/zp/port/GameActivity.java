@@ -408,19 +408,32 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         super.onDestroy();
     }
 
+    private void applySurfaceFrameRate(android.view.Surface surface) {
+        if (surface == null || !surface.isValid()) return;
+        int limit = getIntent().getIntExtra("fps_limit", 30);
+        boolean capped = getIntent().getBooleanExtra("cap_30", limit > 0) && limit > 0;
+        try {
+            if (capped) {
+                surface.setFrameRate((float) limit,
+                        android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                        android.view.Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+            } else {
+                surface.setFrameRate(0f,
+                        android.view.Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                        android.view.Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+            }
+        } catch (IllegalStateException | IllegalArgumentException ignored) { /* Native pacing remains active. */ }
+    }
+
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
-        if (getIntent().getBooleanExtra("cap_30",true)) {
-            try {
-                holder.getSurface().setFrameRate((float)getIntent().getIntExtra("fps_limit",30), android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
-                        android.view.Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
-            } catch (IllegalStateException | IllegalArgumentException ignored) { /* Native pacing remains active. */ }
-        }
+        applySurfaceFrameRate(holder.getSurface());
         NativeBridge.nativeSetSurface(holder.getSurface(), renderWidth, renderHeight);
     }
 
     @Override
     public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+        applySurfaceFrameRate(holder.getSurface());
         // Always report fixed renderWidth x renderHeight so Unity swapchain & Win32 coordinates match 1:1!
         NativeBridge.nativeSetSurface(holder.getSurface(), renderWidth, renderHeight);
     }

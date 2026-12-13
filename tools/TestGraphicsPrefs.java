@@ -8,7 +8,11 @@ public final class TestGraphicsPrefs {
     public static void main(String[] args) {
         GraphicsPrefs first = new GraphicsPrefs(Collections.emptyMap());
         assert first.profile()==1 && first.width(2712,1220)==1200;
-        assert first.present==0 && first.workers==3 && first.fps==30;
+        assert first.present==0 && first.workers==3 && first.fps==30 && first.pinCores;
+        GraphicsPrefs eas = new GraphicsPrefs(Map.of("pin_cores_v10",false));
+        assert !eas.pinCores && eas.profile()==3;
+        eas.preset(1);
+        assert eas.pinCores && eas.profile()==1;
         GraphicsPrefs classic = new GraphicsPrefs(Map.of("scale_idx_v2",3,"low_vram_v1",false,
                 "cap_30",false,"world_mode_v6",1,"prefer_fifo_v1",true));
         assert classic.height==720 && classic.width(2400,1080)==1280;

@@ -2,6 +2,21 @@ use super::*;
 #[cfg(target_os = "android")]
 use std::sync::OnceLock;
 
+static PINNING_ENABLED: AtomicBool = AtomicBool::new(true);
+
+pub fn set_pinning_enabled(enabled: bool) {
+    PINNING_ENABLED.store(enabled, Ordering::Relaxed);
+    android_log(&format!(
+        "[threads] affinity policy: {}",
+        if enabled { "pinned" } else { "unpinned (Android EAS / ADPF)" }
+    ));
+}
+
+#[allow(dead_code)]
+pub fn pinning_enabled() -> bool {
+    PINNING_ENABLED.load(Ordering::Relaxed)
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Affinity {
@@ -121,7 +136,7 @@ fn detect_tiers() -> Option<CpuTiers> {
 
 #[cfg(target_os = "android")]
 pub fn pin_affinity(tid: u64, affinity: Affinity) {
-    if affinity == Affinity::Any {
+    if !PINNING_ENABLED.load(Ordering::Relaxed) || affinity == Affinity::Any {
         return;
     }
     let Some(t) = detect_tiers() else { return };

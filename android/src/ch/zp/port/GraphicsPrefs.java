@@ -10,7 +10,7 @@ final class GraphicsPrefs {
     static final String[] WORLDS = {"Original", "Mobile", "Performance", "Turbo"};
     static final String[] TEXTURES = {"Balanced", "High"};
     int height, fps, workers, present, world;
-    boolean classic, high, characters;
+    boolean classic, high, characters, pinCores;
 
     static int index(int[] choices, int value) {
         for (int i = 0; i < choices.length; i++) if (choices[i] == value) return i;
@@ -54,6 +54,7 @@ final class GraphicsPrefs {
         present = number(data, "present_v9", data.containsKey("prefer_fifo_v1")
                 ? (Boolean.TRUE.equals(data.get("prefer_fifo_v1")) ? 2 : 1) : 0);
         if (present < 0 || present > 2) present = 0;
+        pinCores = !Boolean.FALSE.equals(data.get("pin_cores_v10"));
     }
 
     void preset(int index) {
@@ -64,6 +65,7 @@ final class GraphicsPrefs {
         workers = index == 0 ? 2 : 3;
         present = 0;
         characters = classic = false;
+        pinCores = true;
     }
 
     int profile() {
@@ -71,7 +73,8 @@ final class GraphicsPrefs {
         for (int i = 0; i < 3; i++) {
             sample.preset(i);
             if (height == sample.height && fps == sample.fps && workers == sample.workers
-                    && world == sample.world && high == sample.high && !classic && !characters && present == 0)
+                    && world == sample.world && high == sample.high && !classic && !characters
+                    && present == 0 && pinCores)
                 return i;
         }
         return 3;

@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -8,6 +9,14 @@ use iced_x86::Mnemonic;
 use pe_loader::ParsedPe64;
 use rayon::prelude::*;
 use rejit_x64::{AotBundle, AotFuncRecord, AotModuleBundle, TargetArch, Translator};
+
+/// GameAssembly.dll RVAs intercepted by zpruntime hooks — never inline these during AOT.
+const GAME_ASSEMBLY_EXCLUDED_RVAS: &[u32] = &[
+    0x6E04B0, 0x6E0740, 0x72F020, 0x74F000, 0x751B50, 0x761C50, 0xABD250, 0xAD39C0, 0xAD3A20,
+    0xAD3D70, 0xAD41B0, 0xAD4760, 0xAD4FA0, 0xAD5060, 0xAD6F20, 0xADD000, 0xADE120, 0xADFD40,
+    0xBA51A0, 0xFB2E80, 0xFB30F0, 0xFB3500, 0xFB3F10, 0xFB40B0, 0xFB40F0, 0xFB43A0, 0x28D2D40,
+    0x408AB70, 0x40AE9B0, 0x412CE20, 0x485C920,
+];
 
 const ZERO_PARADES_MODULES: &[&str] = &[
     "ZeroParades.exe",
@@ -28,21 +37,31 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
         eprintln!("Usage:");
-        eprintln!("  aot_cli <game_dir> <out.bin> [--limit-per-module N] [--modules mod1,mod2] [--profile module-rvas.txt]");
+        eprintln!("  aot_cli <game_dir> <out.bin> [--limit-per-module N] [--large-limit N] [--modules mod1,mod2] [--profile module-rvas.txt] [--inline-leaves]");
         std::process::exit(1);
     }
 
     let game_dir = PathBuf::from(&args[1]);
     let out_path = PathBuf::from(&args[2]);
     let mut limit_per_mod: Option<usize> = None;
+    let mut large_limit: Option<usize> = None;
     let mut filter_mods: Option<Vec<String>> = None;
+    let mut inline_leaves = false;
 
-    let mut profiles = std::collections::HashSet::new();
+    let mut profiles = HashSet::new();
     let mut i = 3;
     while i < args.len() {
         match args[i].as_str() {
+            "--inline-leaves" => {
+                inline_leaves = true;
+                i += 1;
+            }
             "--limit-per-module" if i + 1 < args.len() => {
                 limit_per_mod = args[i + 1].parse().ok();
+                i += 2;
+            }
+            "--large-limit" if i + 1 < args.len() => {
+                large_limit = args[i + 1].parse().ok();
                 i += 2;
             }
             "--modules" if i + 1 < args.len() => {
@@ -88,6 +107,7 @@ fn main() {
     let mut grand_clean = 0usize;
     let mut grand_total_insns = 0usize;
     let mut grand_unsup_insns = 0usize;
+    let mut grand_inlined = 0usize;
 
     for rel in ZERO_PARADES_MODULES {
         let mod_path = game_dir.join(rel);
@@ -116,8 +136,16 @@ fn main() {
             .filter(|(name, _)| name.eq_ignore_ascii_case(mod_file))
             .map(|(_, rva)| *rva)
             .collect();
-        let limit = limit_per_mod.unwrap_or(usize::MAX);
-        let mut seen_rvas = std::collections::HashSet::new();
+        let limit = if let Some(ll) = large_limit {
+            if merged_ranges.len() > 6000 {
+                ll
+            } else {
+                limit_per_mod.unwrap_or(usize::MAX)
+            }
+        } else {
+            limit_per_mod.unwrap_or(usize::MAX)
+        };
+        let mut seen_rvas = HashSet::new();
         let mut funcs_slice: Vec<_> = merged_ranges
             .iter()
             .copied()
@@ -131,7 +159,8 @@ fn main() {
                 }
             })
             .collect();
-        // Also compile profiled non-.pdata leaf/helper RVAs using the runtime's leaf_extent splitter.
+        // Also compile profiled non-.pdata leaf helpers ONLY when they cleanly terminate in a
+        // straight-line `ret` (avoiding 1 KiB trailing data/padding mis-decodes!).
         let mut extra_leaf = 0usize;
         for &rva in &hot {
             if seen_rvas.contains(&rva) {
@@ -155,8 +184,11 @@ fn main() {
                 } else {
                     (start + 1024).min(relocated_img.len())
                 };
-                let extent = rejit_x64::lower::leaf_extent(&relocated_img[start..raw_end]);
-                if !extent.is_empty() {
+                let window = &relocated_img[start..raw_end];
+                let extent = rejit_x64::lower::leaf_extent(window);
+                // Only emit non-.pdata profiles when leaf_extent found an actual `ret` boundary
+                // (or `merged_function_end_rva` gave exact bounds), never 1 KiB raw padding!
+                if !extent.is_empty() && (extent.len() < 1024 || pe.merged_function_end_rva(rva).is_some()) {
                     funcs_slice.push((rva, rva.saturating_add(extent.len() as u32)));
                     seen_rvas.insert(rva);
                     extra_leaf += 1;
@@ -166,6 +198,20 @@ fn main() {
         if extra_leaf > 0 {
             println!("  +{} non-.pdata profiled leaf functions in {}", extra_leaf, mod_file);
         }
+
+        let mut excluded_rvas: HashSet<u32> = pe.exports.iter().map(|e| e.rva).collect();
+        if mod_file.eq_ignore_ascii_case("GameAssembly.dll") {
+            excluded_rvas.extend(GAME_ASSEMBLY_EXCLUDED_RVAS.iter().copied());
+        }
+        let exec_ranges: Vec<(u32, u32)> = pe
+            .sections
+            .iter()
+            .filter(|s| (s.characteristics & 0x2000_0000) != 0)
+            .map(|s| {
+                let sz = s.virtual_size.max(s.raw_size);
+                (s.virtual_address, s.virtual_address.saturating_add(sz))
+            })
+            .collect();
 
         let results: Vec<_> = funcs_slice
             .par_iter()
@@ -177,7 +223,29 @@ fn main() {
                 }
                 let bytes = &relocated_img[start..end];
                 let guest_va = expected_base.wrapping_add(begin_rva as u64);
-                match translator.compile_function(guest_va, bytes) {
+                let compiled = if inline_leaves {
+                    translator.compile_function_with_inliner(guest_va, bytes, |target_va| {
+                        let rva_u64 = target_va.checked_sub(expected_base)?;
+                        if rva_u64 >= relocated_img.len() as u64 {
+                            return None;
+                        }
+                        let rva = rva_u64 as u32;
+                        if excluded_rvas.contains(&rva) {
+                            return None;
+                        }
+                        let sec_end = exec_ranges
+                            .iter()
+                            .find(|&&(s, e)| rva >= s && rva < e)
+                            .map(|&(_, e)| e)?;
+                        let s = rva as usize;
+                        let limit = (sec_end as usize).min(relocated_img.len());
+                        let stop = (s + 128).min(limit);
+                        (stop > s).then_some(Cow::Borrowed(&relocated_img[s..stop]))
+                    })
+                } else {
+                    translator.compile_function(guest_va, bytes)
+                };
+                match compiled {
                     Ok(cf) => Some((begin_rva, cf)),
                     Err(_) => None,
                 }
@@ -187,11 +255,13 @@ fn main() {
         let mut mod_clean = 0usize;
         let mut mod_insns = 0usize;
         let mut mod_unsup = 0usize;
+        let mut mod_inlined = 0usize;
         let mut aot_recs = Vec::with_capacity(results.len());
         {
             let mut umap = global_unsupported.lock().unwrap();
             for (rva, cf) in results {
                 mod_insns += cf.instruction_count;
+                mod_inlined += cf.inlined_calls;
                 if cf.unsupported_opcodes.is_empty() {
                     mod_clean += 1;
                 } else {
@@ -227,13 +297,14 @@ fn main() {
         };
 
         println!(
-            "  {:<26} funcs={:>6}/{:<6} (merged {}<-{} pdata) clean={:>6} insn_cov={:>6.2}% arm64={:>7.2} MiB ({:.2}s)",
+            "  {:<26} funcs={:>6}/{:<6} (merged {}<-{} pdata) clean={:>6} inlined={:>5} insn_cov={:>6.2}% arm64={:>7.2} MiB ({:.2}s)",
             mod_file,
             aot_recs.len(),
             funcs_slice.len(),
             merged_ranges.len(),
             total_raw_pdata,
             mod_clean,
+            mod_inlined,
             insn_cov,
             code_bytes as f64 / 1048576.0,
             mt0.elapsed().as_secs_f64()
@@ -244,6 +315,7 @@ fn main() {
         grand_clean += mod_clean;
         grand_total_insns += mod_insns;
         grand_unsup_insns += mod_unsup;
+        grand_inlined += mod_inlined;
 
         module_bundles.push(AotModuleBundle {
             module_name: mod_file.to_string(),
@@ -271,10 +343,11 @@ fn main() {
         100.0
     };
     println!(
-        "\nTOTAL: compiled {}/{} functions ({} 100%-clean), instruction coverage {:.2}% ({} insns, {} fallback), bundle {:.2} MiB -> {} in {:.2}s",
+        "\nTOTAL: compiled {}/{} functions ({} 100%-clean, {} leaf calls inlined), instruction coverage {:.2}% ({} insns, {} fallback), bundle {:.2} MiB -> {} in {:.2}s",
         grand_compiled,
         grand_total_funcs,
         grand_clean,
+        grand_inlined,
         overall_cov,
         grand_total_insns,
         grand_unsup_insns,

@@ -337,6 +337,9 @@ public class LauncherActivity extends Activity {
                 gfx.characters?1:0,gfx.world!=3?null:i->{custom=true; gfx.characters=i==1;});
         choice(t("Потоки Unity","Unity workers"),new String[]{autoName(),"2","3","4"},
                 index(WORKERS,gfx.workers),i->{custom=true; gfx.workers=WORKERS[i];});
+        choice(t("Привязка ядер CPU","CPU core pinning"),
+                new String[]{t("Выделенные ядра","Pinned cores"),t("Планировщик Android (EAS)","Android EAS / ADPF")},
+                gfx.pinCores?0:1,i->{custom=true; gfx.pinCores=i==0;});
         action(t("Очистить кэш Vulkan","Clear Vulkan cache")+"   ·   "+size(DriverStore.cacheBytes(this)),
                 ()->confirm(t("Очистить кэш Vulkan?","Clear Vulkan cache?"), ()->{
                     try { DriverStore.clearCache(this); render(false); } catch (Exception e) { error(e); }
@@ -358,7 +361,7 @@ public class LauncherActivity extends Activity {
                 .putInt("world_mode_v6",gfx.world).putBoolean("turbo_characters",gfx.characters)
                 .putBoolean("low_vram_v1",!gfx.high).putBoolean("prefer_fifo_v1",gfx.present==2)
                 .putInt("present_v9",gfx.present).putInt("fps_limit_v8",gfx.fps)
-                .putBoolean("cap_30",gfx.fps!=0).apply();
+                .putBoolean("cap_30",gfx.fps!=0).putBoolean("pin_cores_v10",gfx.pinCores).apply();
     }
 
     private void recoverWorld() {
@@ -892,7 +895,8 @@ public class LauncherActivity extends Activity {
         intent.putExtra("compact", !benchmark || getIntent().getBooleanExtra("compact", true));
         intent.putExtra("profile",benchmark);
         intent.putExtra("vt_mode",benchmark ? getIntent().getIntExtra("vt_mode", 2) : 2);
-        intent.putExtra("stream_flags",getIntent().getIntExtra("stream_flags",9 | 2 | 32 | 64 | 128));
+        int defaultStreamFlags = 9 | (gfx.pinCores ? 2 : 0) | 32 | 64 | 128;
+        intent.putExtra("stream_flags",getIntent().getIntExtra("stream_flags",defaultStreamFlags));
         intent.putExtra("world_mode",gfx.mode());
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         io.submit(()->{

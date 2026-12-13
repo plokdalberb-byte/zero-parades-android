@@ -903,6 +903,9 @@ pub struct Win32Runtime {
     heap_live_bytes: AtomicU64,
     heap_peak_bytes: AtomicU64,
     vm_committed_bytes: AtomicU64,
+    vm_decommit_bytes: AtomicU64,
+    vm_reset_bytes: AtomicU64,
+    vm_release_bytes: AtomicU64,
     tp_works: Mutex<HashMap<u64, ThreadpoolWork>>,
     tp_timers: Mutex<HashMap<u64, ThreadpoolTimer>>,
     next_tp_handle: AtomicU64,
@@ -972,6 +975,9 @@ impl Win32Runtime {
             heap_live_bytes: AtomicU64::new(0),
             heap_peak_bytes: AtomicU64::new(0),
             vm_committed_bytes: AtomicU64::new(0),
+            vm_decommit_bytes: AtomicU64::new(0),
+            vm_reset_bytes: AtomicU64::new(0),
+            vm_release_bytes: AtomicU64::new(0),
             tp_works: Mutex::new(HashMap::new()),
             tp_timers: Mutex::new(HashMap::new()),
             next_tp_handle: AtomicU64::new(0x70000),
@@ -1228,6 +1234,17 @@ impl Win32Runtime {
         )
     }
 
+    /// Returns cumulative reclaimed VirtualAlloc bytes `(decommit_mb, reset_mb, release_mb)`.
+    #[inline]
+    pub fn vm_reclaim_stats_mb(&self) -> (f64, f64, f64) {
+        const MIB: f64 = 1024.0 * 1024.0;
+        (
+            self.vm_decommit_bytes.load(Ordering::Relaxed) as f64 / MIB,
+            self.vm_reset_bytes.load(Ordering::Relaxed) as f64 / MIB,
+            self.vm_release_bytes.load(Ordering::Relaxed) as f64 / MIB,
+        )
+    }
+
     pub fn virtual_alloc(&self, req_addr: u64, size: usize, alloc_type: u32, protect: u32) -> u64 {
         self.virtual_alloc_with_caller(req_addr, size, alloc_type, protect, 0)
     }
@@ -1256,7 +1273,10 @@ impl Win32Runtime {
                 #[cfg(unix)]
                 if (is_reset || is_commit) && !reg.host_change(start,end,
                     (!is_reset).then_some(protect.max(1)),is_reset) {return 0;}
-                if is_commit && !is_reset {
+                if is_reset {
+                    self.vm_reset_bytes
+                        .fetch_add((end - start) as u64, Ordering::Relaxed);
+                } else if is_commit {
                     reg.update(start, end, protect.max(1), &self.vm_committed_bytes);
                 }
                 return page;
@@ -1374,6 +1394,8 @@ impl Win32Runtime {
             };
             if let Some(reg) = removed {
                 if reg.committed_bytes > 0 {
+                    self.vm_release_bytes
+                        .fetch_add(reg.committed_bytes as u64, Ordering::Relaxed);
                     let _ = self.vm_committed_bytes.fetch_update(
                         Ordering::Relaxed,
                         Ordering::Relaxed,
@@ -1399,6 +1421,8 @@ impl Win32Runtime {
                 #[cfg(not(unix))]
                 unsafe { ptr.write_bytes(0, end - start) };
                 reg.update(start, end, 0, &self.vm_committed_bytes);
+                self.vm_decommit_bytes
+                    .fetch_add((end - start) as u64, Ordering::Relaxed);
                 return true;
             }
         }
@@ -4713,6 +4737,9 @@ mod tests {
         assert_eq!(info[3], 4096);
         for _ in 0..2 { assert!(rt.virtual_free(base + 4096, 4096, 0x4000)); }
         assert_eq!(rt.vm_committed_bytes.load(Ordering::Relaxed), 4096);
+        assert!(rt.vm_decommit_bytes.load(Ordering::Relaxed) >= 4096);
+        assert_eq!(rt.virtual_alloc(base + 8192, 4096, 0x80000, 4), base + 8192);
+        assert_eq!(rt.vm_reset_bytes.load(Ordering::Relaxed), 4096);
         rt.virtual_query(base, info.as_mut_ptr() as u64, 48);
         assert_eq!(info[3], 8192);
         assert_eq!(info[4] as u32, 0x2000);

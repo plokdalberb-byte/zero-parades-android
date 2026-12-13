@@ -3,6 +3,7 @@
 use super::*;
 use std::cell::Cell;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 type Step = (&'static str, u32, u32);
@@ -10,6 +11,7 @@ const PATHS: &[&[Step]] = include!("crowd_paths.in");
 pub const ACTIVE: u64 = 0x412ce20;
 pub const PRE_RENDER: u64 = 0xba51a0;
 const SET_FROM_ROUTINE: u64 = 0xfb36be;
+const SET_FROM_SHOW_ALL: u64 = 0xfb3280;
 const SELF: u64 = 0x412ced0;
 const TRANSFORM: u64 = 0x412ca00;
 const GAME_OBJECT: u64 = 0x41276e0;
@@ -80,6 +82,58 @@ fn allow(elapsed: u64, due: u64, urgent: bool, flush_all: bool, done: usize, us:
     }
     elapsed >= due && done < 2 && us < BUDGET
 }
+struct TrieNode {
+    name: &'static str,
+    count: u32,
+    is_leaf: bool,
+    /// Outgoing edges grouped by child transform index so each child node is queried once.
+    edges: Vec<(u32, Vec<TrieNode>)>,
+}
+
+fn insert_path(nodes: &mut Vec<TrieNode>, path: &[Step]) {
+    let Some(&(name, count, child_idx)) = path.first() else {
+        return;
+    };
+    let pos = match nodes.iter().position(|n| n.name == name && n.count == count) {
+        Some(i) => i,
+        None => {
+            nodes.push(TrieNode {
+                name,
+                count,
+                is_leaf: false,
+                edges: Vec::new(),
+            });
+            nodes.len() - 1
+        }
+    };
+    let node = &mut nodes[pos];
+    if path.len() == 1 {
+        node.is_leaf = true;
+    } else if child_idx < count {
+        let edge_pos = match node.edges.iter().position(|(idx, _)| *idx == child_idx) {
+            Some(i) => i,
+            None => {
+                node.edges.push((child_idx, Vec::new()));
+                node.edges.len() - 1
+            }
+        };
+        insert_path(&mut node.edges[edge_pos].1, &path[1..]);
+    }
+}
+
+fn build_trie(paths: &[&[Step]]) -> Vec<TrieNode> {
+    let mut roots = Vec::new();
+    for path in paths {
+        insert_path(&mut roots, path);
+    }
+    roots
+}
+
+fn crowd_trie() -> &'static [TrieNode] {
+    static TRIE: OnceLock<Vec<TrieNode>> = OnceLock::new();
+    TRIE.get_or_init(|| build_trie(PATHS))
+}
+
 struct Calls<'a> {
     d: ZeroParadesDelegate,
     ctx: &'a mut GuestContext,
@@ -111,11 +165,6 @@ impl Calls<'_> {
         buf[..n].copy_from_slice(src);
         Some(n)
     }
-    fn matches(&mut self, obj: u64, name: &str) -> bool {
-        let mut buf = [0u16; 96];
-        self.read_name_u16(obj, &mut buf)
-            .is_some_and(|n| buf[..n].iter().copied().eq(name.encode_utf16()))
-    }
     fn distant(&mut self, camera: u64, tr: u64) -> bool {
         if !self.live(camera) || !self.live(tr) {
             return false;
@@ -131,24 +180,65 @@ impl Calls<'_> {
         }
         self.run(self.base + PROJECT, dst, camera, pos) == dst && far(v.0)
     }
-    fn skin(&mut self, mut tr: u64, path: &[Step]) -> Option<u64> {
-        for (i, &(name, n, index)) in path.iter().enumerate() {
-            if !self.live(tr) || self.call(COUNT, tr, 0) as u32 != n || !self.matches(tr, name) {
-                return None;
+    fn walk_trie(
+        &mut self,
+        parent_tr: u64,
+        edges: &[(u32, Vec<TrieNode>)],
+        camera: u64,
+        h: Handles,
+        q: &mut Vec<Pending>,
+        start: Instant,
+        delayed: &AtomicU64,
+    ) {
+        for (child_idx, candidates) in edges {
+            if q.len() >= MAX_PENDING || start.elapsed().as_micros() >= PREPARE_BUDGET {
+                break;
             }
+            let tr = self.call(CHILD, parent_tr, *child_idx as u64);
+            if !self.live(tr) {
+                continue;
+            }
+            let cnt = self.call(COUNT, tr, 0) as u32;
+            if !candidates.iter().any(|cand| cand.count == cnt) {
+                continue;
+            }
+            let mut name_buf = [0u16; 96];
+            let Some(name_len) = self.read_name_u16(tr, &mut name_buf) else {
+                continue;
+            };
+            let Some(matched) = candidates.iter().find(|cand| {
+                cand.count == cnt
+                    && name_buf[..name_len]
+                        .iter()
+                        .copied()
+                        .eq(cand.name.encode_utf16())
+            }) else {
+                continue;
+            };
             let go = self.call(GAME_OBJECT, tr, 0);
             if !self.live(go) || self.call(SELF, go, 0) as u8 == 0 {
-                return None;
+                continue;
             }
-            if i + 1 == path.len() {
-                return Some(go);
+            if matched.is_leaf {
+                let model = self.call(TRANSFORM, go, 0);
+                if self.distant(camera, model) {
+                    let handle = self.run(h.new, go, 0, 0);
+                    if handle != 0 {
+                        self.call(ACTIVE, go, 0);
+                        let delay = due(q.len(), MAX_PENDING);
+                        q.push(Pending {
+                            handle,
+                            start,
+                            due: delay,
+                        });
+                        delayed.fetch_add(1, Relaxed);
+                    }
+                }
             }
-            if index >= n {
-                return None;
+            if !matched.edges.is_empty() {
+                self.walk_trie(tr, &matched.edges, camera, h, q, start, delayed);
             }
-            tr = self.call(CHILD, tr, index as u64);
         }
-        None
     }
 }
 impl Crowd {
@@ -186,12 +276,11 @@ impl Crowd {
         let group = ctx.regs[1];
         let prepare = id == ACTIVE;
         if prepare {
-            if !normal
-                || ctx.regs[2] as u8 != 1
-                || !valid(group)
-                || !valid(ctx.regs[4])
-                || unsafe { (ctx.regs[4] as *const u64).read() } != world.base + SET_FROM_ROUTINE
-            {
+            if !normal || ctx.regs[2] as u8 != 1 || !valid(group) || !valid(ctx.regs[4]) {
+                return;
+            }
+            let ret = unsafe { (ctx.regs[4] as *const u64).read() };
+            if ret != world.base + SET_FROM_ROUTINE && ret != world.base + SET_FROM_SHOW_ALL {
                 return;
             }
         } else if self.queue.lock().is_empty() {
@@ -220,46 +309,28 @@ impl Crowd {
                 let root = c.call(TRANSFORM, group, 0);
                 if c.live(root) {
                     let count = c.call(COUNT, root, 0) as u32;
-                    let mut group_name_buf = [0u16; 96];
-                    let mut group_name_len: Option<Option<usize>> = None;
-                    for path in PATHS {
-                        let (name, n, index) = path[0];
-                        if n != count || index >= n {
-                            continue;
+                    let roots = crowd_trie();
+                    if roots.iter().any(|r| r.count == count) {
+                        let mut group_name_buf = [0u16; 96];
+                        if let Some(len) = c.read_name_u16(group, &mut group_name_buf) {
+                            if let Some(matched_root) = roots.iter().find(|r| {
+                                r.count == count
+                                    && group_name_buf[..len]
+                                        .iter()
+                                        .copied()
+                                        .eq(r.name.encode_utf16())
+                            }) {
+                                c.walk_trie(
+                                    root,
+                                    &matched_root.edges,
+                                    camera,
+                                    h,
+                                    &mut q,
+                                    start,
+                                    &self.delayed,
+                                );
+                            }
                         }
-                        // Read the group name at most once per activation; multiple audited roots
-                        // (e.g. Pedestrians, NPCs, DramaticEncounters, RTOs) can share a child count.
-                        let len = *group_name_len
-                            .get_or_insert_with(|| c.read_name_u16(group, &mut group_name_buf));
-                        let Some(len) = len else {
-                            break;
-                        };
-                        if !group_name_buf[..len].iter().copied().eq(name.encode_utf16()) {
-                            continue;
-                        }
-                        if q.len() >= MAX_PENDING || start.elapsed().as_micros() >= PREPARE_BUDGET {
-                            break;
-                        }
-                        let tr = c.call(CHILD, root, index as u64);
-                        let Some(go) = c.skin(tr, &path[1..]) else {
-                            continue;
-                        };
-                        let model = c.call(TRANSFORM, go, 0);
-                        if !c.distant(camera, model) {
-                            continue;
-                        }
-                        let handle = c.run(h.new, go, 0, 0);
-                        if handle == 0 {
-                            continue;
-                        }
-                        c.call(ACTIVE, go, 0);
-                        let delay = due(q.len(), MAX_PENDING);
-                        q.push(Pending {
-                            handle,
-                            start,
-                            due: delay,
-                        });
-                        self.delayed.fetch_add(1, Relaxed);
                     }
                 }
             }
@@ -344,4 +415,39 @@ fn background_quota() {
             p[0].0
         );
     }
+
+    // Verify prefix tree preserves every single one of the 303 audited paths and shares prefixes.
+    fn collect(nodes: &[TrieNode], prefix: &mut Vec<Step>, out: &mut Vec<Vec<Step>>) {
+        for n in nodes {
+            if n.is_leaf {
+                let mut leaf = prefix.clone();
+                leaf.push((n.name, n.count, 0));
+                out.push(leaf);
+            }
+            for (idx, children) in &n.edges {
+                prefix.push((n.name, n.count, *idx));
+                collect(children, prefix, out);
+                prefix.pop();
+            }
+        }
+    }
+    fn count_nodes(nodes: &[TrieNode]) -> usize {
+        nodes
+            .iter()
+            .map(|n| 1 + n.edges.iter().map(|(_, c)| count_nodes(c)).sum::<usize>())
+            .sum()
+    }
+    let trie = crowd_trie();
+    let mut rebuilt = Vec::new();
+    collect(trie, &mut Vec::new(), &mut rebuilt);
+    let mut expected: Vec<Vec<Step>> = PATHS.iter().map(|p| p.to_vec()).collect();
+    rebuilt.sort();
+    expected.sort();
+    assert_eq!(rebuilt, expected);
+    let linear_steps: usize = PATHS.iter().map(|p| p.len()).sum();
+    let trie_nodes = count_nodes(trie);
+    assert!(
+        trie_nodes < 700 && linear_steps - trie_nodes > 500,
+        "expected trie ({trie_nodes} nodes) to eliminate >500 shared ancestor visits vs linear ({linear_steps} steps)"
+    );
 }
