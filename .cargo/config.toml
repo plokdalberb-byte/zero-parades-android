@@ -1,0 +1,6 @@
+[target.aarch64-linux-android]
+# Enforce 16 KiB ELF segment alignment for Android 15+ devices.
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384", "-C", "link-arg=-Wl,-z,common-page-size=16384"]
+# Android NDK linker/ar are configured automatically by android/build_apk.ps1 via
+# CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER and CARGO_TARGET_AARCH64_LINUX_ANDROID_AR,
+# or you may export them manually in your shell when invoking `cargo build` directly.
