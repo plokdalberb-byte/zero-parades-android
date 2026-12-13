@@ -632,21 +632,15 @@ impl VirtualFs {
                 let key = (start_off, dst.len());
                 let exact_repeat = cursor.recent[slot] == key;
                 let overlap_repeat = exact_repeat || (cursor.kind == 1 && is_recent_asset_hit(&cursor.recent, start_off, n));
-                // Evict one-shot streamed payload pages from Linux page cache while keeping
-                // headers (< 64 KiB), small `.bundle` metadata/clip reads (< 128 KiB), and
-                // repeated `.bundle` chunks warm.
+                // Defer `posix_fadvise` until after `guard` drops (while `entry` keeps `fd` alive)
+                // so concurrent operations on the same handle never wait behind page-cache eviction.
                 #[cfg(unix)]
-                if should_evict_asset_read(cursor.kind, start_off, n, overlap_repeat) {
+                let fadvise_fd = if should_evict_asset_read(cursor.kind, start_off, n, overlap_repeat) {
                     use std::os::unix::io::AsRawFd;
-                    unsafe {
-                        libc::posix_fadvise(
-                            file.as_raw_fd(),
-                            start_off as libc::off_t,
-                            n as libc::off_t,
-                            libc::POSIX_FADV_DONTNEED,
-                        );
-                    }
-                }
+                    Some(file.as_raw_fd())
+                } else {
+                    None
+                };
                 #[cfg(not(unix))]
                 let _ = overlap_repeat;
                 if cursor.kind==1 {if let Some(cb)=&self.on_bundle{cb(cursor.file_id,start_off,n as u64,ns);}}
@@ -662,6 +656,18 @@ impl VirtualFs {
                 cursor.offset = start_off + n as u64;
                 let vtc = cursor.kind == 0;
                 drop(guard);
+                #[cfg(unix)]
+                if let Some(fd) = fadvise_fd {
+                    unsafe {
+                        libc::posix_fadvise(
+                            fd,
+                            start_off as libc::off_t,
+                            n as libc::off_t,
+                            libc::POSIX_FADV_DONTNEED,
+                        );
+                    }
+                }
+                drop(entry);
                 if vtc && n >= 74 {
                     if let Some(cb) = &self.on_vtc { cb(&dst[..n]); }
                 }

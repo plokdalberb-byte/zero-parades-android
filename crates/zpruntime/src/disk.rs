@@ -36,7 +36,13 @@ pub struct Disk {
     pub micros: AtomicU64,
 }
 impl Disk {
-    pub fn open(path: &Path, signature: u64, jit: &JitEngine, lazy_aot: Option<&LazyAot>) -> Option<Self> {
+    pub fn open(
+        path: &Path,
+        signature: u64,
+        jit: &JitEngine,
+        lazy_aot: Option<&LazyAot>,
+        hot_so: Option<&hot_so::HotCodeSo>,
+    ) -> Option<Self> {
         let file = File::open(path).ok()?;
         let mut entries = HashMap::new();
         let data = std::fs::read(path.with_extension("hot7")).unwrap_or_default();
@@ -56,7 +62,7 @@ impl Disk {
             let pos = off + 16;
             off = pos + code.len() as u64;
             if jit.lookup(va).is_none() {
-                if lazy_aot.is_some_and(|a| a.contains(va)) {
+                if hot_so.is_some_and(|h| h.contains(va)) || lazy_aot.is_some_and(|a| a.contains(va)) {
                     skipped_aot += 1;
                     return Ok(());
                 }
@@ -255,13 +261,13 @@ mod tests {
         let _ = std::fs::remove_file(&p);
         rejit_x64::append_disk_jit_cache(&p, 9, &[(10, vec![1, 2]), (20, vec![3, 4, 5])]).unwrap();
         let jit = JitEngine::new_growable(TargetArch::HostNative, 65536, 65536).unwrap();
-        let d = Disk::open(&p, 9, &jit, None).unwrap();
+        let d = Disk::open(&p, 9, &jit, None, None).unwrap();
         assert_eq!(d.fetch(20), Some(vec![3, 4, 5]));
         assert_eq!(d.fetch(11), None);
         d.flush(&p);
         drop(d);
-        assert!(Disk::open(&p, 8, &jit, None).unwrap().fetch(20).is_none());
-        let d = Disk::open(&p, 9, &jit, None).unwrap();
+        assert!(Disk::open(&p, 8, &jit, None, None).unwrap().fetch(20).is_none());
+        let d = Disk::open(&p, 9, &jit, None, None).unwrap();
         assert!(jit.lookup(20).is_some());
         assert_eq!(d.fetch(10), Some(vec![1, 2]));
         drop(d);

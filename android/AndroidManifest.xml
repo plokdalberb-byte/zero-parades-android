@@ -28,6 +28,8 @@
         android:allowNativeHeapPointerTagging="false"
         android:theme="@android:style/Theme.Material.NoActionBar">
 
+        <profileable android:shell="true" />
+
         <activity
             android:name=".LauncherActivity"
             android:theme="@style/Launcher"

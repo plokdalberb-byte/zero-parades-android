@@ -68,11 +68,19 @@ impl Submit {
         Some(self.info.as_ptr() as u64)
     }
 }
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum RequestStatus {
+    Unavailable,
+    AlreadyEnabled,
+    Added,
+}
+
 #[derive(Default)]
 pub(super) struct Clock {
     device: u64,
     chain: u64,
     refresh: u64,
+    phase: u64,
     id: u32,
     last: u64,
     actual: u64,
@@ -84,25 +92,34 @@ pub(super) struct Clock {
     refresh_fn: usize,
     past_fn: usize,
 }
-fn period(refresh: u64, target: u64) -> Option<u64> {
-    if !(3_000_000..=40_000_000).contains(&refresh) {
+fn step_period(refresh: u64, target: u64, phase: &mut u64) -> Option<u64> {
+    if !(3_000_000..=40_000_000).contains(&refresh) || target < refresh.saturating_mul(95) / 100 {
         return None;
     }
-    let frames = (target + refresh / 2) / refresh;
-    let p = frames * refresh;
-    (frames != 0 && p.abs_diff(target) < target / 100).then_some(p)
+    let nearest = (target + refresh / 2) / refresh;
+    let exact = nearest * refresh;
+    if nearest != 0 && exact.abs_diff(target) < target / 100 {
+        *phase = 0;
+        return Some(exact);
+    }
+    // Fractional refresh cadence (e.g. 45 FPS @ 120 Hz -> 2,3,3 ticks averaging 22.22ms).
+    let budget = target.saturating_add(*phase);
+    let ticks = (budget / refresh).max(1);
+    let step = ticks * refresh;
+    *phase = budget.saturating_sub(step);
+    Some(step)
 }
-fn deadline(last: u64, now: u64, actual: u64, tick: u64, p: u64) -> u64 {
+fn deadline(last: u64, now: u64, actual: u64, tick: u64, p: u64) -> (u64, bool) {
     let lead = tick.min(8_000_000);
     let next = last.saturating_add(p);
     if last == 0 || now > next {
-        return now + lead;
+        return (now + lead, true);
     }
     if actual == 0 || actual > now || now - actual > 500_000_000 {
-        return next;
+        return (next, false);
     }
     let locked = actual + ((next.saturating_sub(actual) + tick / 2) / tick) * tick;
-    locked.max(now)
+    (locked.max(now), false)
 }
 #[cfg(unix)]
 fn now_ns() -> u64 {
@@ -148,6 +165,7 @@ impl Clock {
             }
             if self.refresh.abs_diff(tick) > 100_000 {
                 self.last = 0;
+                self.phase = 0;
                 self.actual = 0;
                 self.missing = 0;
                 log(&format!("[display8] refresh_ns={tick}"));
@@ -223,14 +241,18 @@ impl Clock {
             return None;
         }
         self.id = self.id.wrapping_add(1).max(1);
-        let Some(p) = period(self.refresh, target) else {
+        let Some(p) = step_period(self.refresh, target, &mut self.phase) else {
             // Retry refresh query without accumulating "missing" samples.
             self.missing = 0;
             self.last = 0;
+            self.phase = 0;
             return None;
         };
         let now = now_ns();
-        let goal = deadline(self.last, now, self.actual, self.refresh, p);
+        let (goal, reset_phase) = deadline(self.last, now, self.actual, self.refresh, p);
+        if reset_phase {
+            self.phase = 0;
+        }
         let submit = goal.saturating_sub(self.refresh.min(8_000_000));
         let info = out.wrap(source, sc, self.id, goal.saturating_sub(self.refresh / 2))?;
         self.last = goal;
@@ -244,18 +266,21 @@ pub(super) unsafe fn request(
     physical: u64,
     ci: &mut [u8; 72],
     names: &mut Vec<u64>,
-) -> bool {
+) -> RequestStatus {
     let n = u32::from_ne_bytes(ci[48..52].try_into().unwrap()) as usize;
     let base = u64::from_ne_bytes(ci[56..64].try_into().unwrap());
     if n == 0 || n > 512 || base == 0 {
-        return false;
+        return RequestStatus::Unavailable;
     }
     names.extend_from_slice(std::slice::from_raw_parts(base as *const u64, n));
+    if names.iter().any(|&p| p == 0) {
+        return RequestStatus::Unavailable;
+    }
     if names
         .iter()
-        .any(|&p| p == 0 || CStr::from_ptr(p as *const _).to_bytes_with_nul() == EXT)
+        .any(|&p| CStr::from_ptr(p as *const _).to_bytes_with_nul() == EXT)
     {
-        return false;
+        return RequestStatus::AlreadyEnabled;
     }
     let mut count = 0u32;
     let mut a = [
@@ -274,35 +299,44 @@ pub(super) unsafe fn request(
         || count == 0
         || count > 2048
     {
-        return false;
+        return RequestStatus::Unavailable;
     }
     let mut ext = vec![[0u32; 65]; count as usize];
     a[3] = ext.as_mut_ptr() as u64;
     if v.call_real("vkEnumerateDeviceExtensionProperties", &a) != Some(0) {
-        return false;
+        return RequestStatus::Unavailable;
     }
     if !ext
         .iter()
         .take(count as usize)
         .any(|e| std::slice::from_raw_parts(e.as_ptr().cast::<u8>(), EXT.len()) == EXT)
     {
-        return false;
+        return RequestStatus::Unavailable;
     }
     names.push(EXT.as_ptr() as u64);
     ci[48..52].copy_from_slice(&(names.len() as u32).to_ne_bytes());
     ci[56..64].copy_from_slice(&(names.as_ptr() as u64).to_ne_bytes());
-    true
+    RequestStatus::Added
 }
 #[test]
 fn refresh_and_late_frame() {
-    let t = 8_333_333;
-    assert_eq!(period(t, 41_666_667), Some(5 * t));
-    assert_eq!(period(t, 33_333_333), Some(4 * t));
-    assert_eq!(period(16_666_667, 41_666_667), None);
-    assert_eq!(period(0, 33_333_333), None);
+    let t120 = 8_333_333u64;
+    let t90 = 11_111_111u64;
+    let mut ph = 0u64;
+    assert_eq!(step_period(t120, 41_666_667, &mut ph), Some(5 * t120));
+    assert_eq!(step_period(t120, 33_333_333, &mut ph), Some(4 * t120));
+    assert_eq!(step_period(t120, 25_000_000, &mut ph), Some(3 * t120));
+    assert_eq!(step_period(t90, 22_222_222, &mut ph), Some(2 * t90));
+    assert_eq!(step_period(0, 33_333_333, &mut ph), None);
+    // 45 FPS @ 120 Hz -> smooth fractional 2,3,3 tick cadence totaling 8 ticks (~66.67ms) every 3 frames!
+    ph = 0;
+    let s1 = step_period(t120, 22_222_222, &mut ph).unwrap();
+    let s2 = step_period(t120, 22_222_222, &mut ph).unwrap();
+    let s3 = step_period(t120, 22_222_222, &mut ph).unwrap();
+    assert_eq!([s1 / t120, s2 / t120, s3 / t120], [2, 3, 3]);
     let now = 500_000_000;
-    assert_eq!(deadline(100_000_000, now, 0, t, 4 * t) - 8_000_000, now);
-    assert_eq!(deadline(now, now + 1, now, t, 5 * t), now + 5 * t);
+    assert_eq!(deadline(100_000_000, now, 0, t120, 4 * t120), (now + 8_000_000, true));
+    assert_eq!(deadline(now, now + 1, now, t120, 5 * t120), (now + 5 * t120, false));
 }
 #[test]
 fn present_copy_preserves_guest_chain() {

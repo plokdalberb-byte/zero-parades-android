@@ -61,8 +61,125 @@ pub struct CompiledFunction {
     pub direct_relocs: Vec<(u32, u64)>,
 }
 
-const MAX_INLINE_LEAF_INSNS: usize = 12;
-const MAX_INLINE_BUDGET_PER_FUNC: usize = 64;
+/// Interprocedural register-clobber summary for an intra-module direct `BL` callee.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CalleeRegSummary {
+    /// Bitmask of GPRs (0..15) that the callee or any transitive callee may modify.
+    pub clobbers_gpr: u16,
+    /// Bitmask of XMMs (0..15) that the callee or any transitive callee may modify.
+    pub clobbers_xmm: u16,
+}
+
+impl CalleeRegSummary {
+    pub const ALL: Self = Self {
+        clobbers_gpr: 0xFFFF,
+        clobbers_xmm: 0xFFFF,
+    };
+}
+
+/// Raw local register-write & direct-call summary of one guest function, used by `aot_cli`
+/// to compute a conservative bottom-up fixed-point `CalleeRegSummary` across a PE module.
+#[derive(Debug, Clone)]
+pub struct RawFuncRegSummary {
+    pub local_gpr_write: u16,
+    pub local_xmm_write: u16,
+    pub direct_callees: Vec<u64>,
+    pub has_unknown: bool,
+}
+
+/// Decodes one guest function and extracts its local GPR/XMM write masks and external
+/// direct-branch/call targets for whole-module interprocedural clobber analysis.
+pub fn summarize_function_regs(guest_va: u64, bytes: &[u8]) -> RawFuncRegSummary {
+    if bytes.is_empty() {
+        return RawFuncRegSummary {
+            local_gpr_write: 0xFFFF,
+            local_xmm_write: 0xFFFF,
+            direct_callees: Vec::new(),
+            has_unknown: true,
+        };
+    }
+    let func_end = guest_va.wrapping_add(bytes.len() as u64);
+    let mut decoder = Decoder::with_ip(64, bytes, guest_va, DecoderOptions::NONE);
+    let mut local_gpr_write = 1u16 << 4; // RSP always touched by CALL/RET
+    let mut local_xmm_write = 0u16;
+    let mut direct_callees = Vec::new();
+    let mut has_unknown = false;
+    let mut last_ins: Option<Instruction> = None;
+
+    while decoder.can_decode() {
+        let ins = decoder.decode();
+        if ins.is_invalid() {
+            has_unknown = true;
+            break;
+        }
+        let m = ins.mnemonic();
+        if matches!(
+            m,
+            Mnemonic::Syscall
+                | Mnemonic::Int
+                | Mnemonic::Int3
+                | Mnemonic::Into
+                | Mnemonic::Ud2
+                | Mnemonic::Xrstor
+                | Mnemonic::Xrstor64
+                | Mnemonic::Fxrstor
+                | Mnemonic::Fxrstor64
+        ) {
+            has_unknown = true;
+        }
+        let (_, _, gw, _, _, xw) = ins_reg_effects(&ins);
+        local_gpr_write |= gw;
+        local_xmm_write |= xw;
+
+        match ins.flow_control() {
+            FlowControl::Call => {
+                if ins.op_kind(0) == OpKind::NearBranch64 || ins.op_kind(0) == OpKind::NearBranch32
+                {
+                    direct_callees.push(ins.near_branch_target());
+                } else {
+                    has_unknown = true;
+                }
+            }
+            FlowControl::IndirectCall
+            | FlowControl::IndirectBranch
+            | FlowControl::Exception
+            | FlowControl::Interrupt => {
+                has_unknown = true;
+            }
+            FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch => {
+                let target = ins.near_branch_target();
+                if target < guest_va || target >= func_end {
+                    direct_callees.push(target);
+                }
+            }
+            _ => {}
+        }
+        last_ins = Some(ins);
+    }
+
+    if let Some(last) = last_ins {
+        if !matches!(
+            last.flow_control(),
+            FlowControl::Return
+                | FlowControl::UnconditionalBranch
+                | FlowControl::IndirectBranch
+                | FlowControl::Exception
+                | FlowControl::Interrupt
+        ) {
+            direct_callees.push(last.next_ip());
+        }
+    }
+
+    RawFuncRegSummary {
+        local_gpr_write,
+        local_xmm_write,
+        direct_callees,
+        has_unknown,
+    }
+}
+
+const MAX_INLINE_LEAF_INSNS: usize = 24;
+const MAX_INLINE_BUDGET_PER_FUNC: usize = 96;
 
 #[inline]
 fn is_rsp_reg(reg: Register) -> bool {
@@ -158,6 +275,16 @@ fn is_pure_inlinable_mnemonic(m: Mnemonic) -> bool {
             | Movdqu
             | Movd
             | Movq
+            | Vmovss
+            | Vmovsd
+            | Vmovaps
+            | Vmovups
+            | Vmovapd
+            | Vmovupd
+            | Vmovdqa
+            | Vmovdqu
+            | Vmovd
+            | Vmovq
             | Addss
             | Addsd
             | Addps
@@ -184,18 +311,56 @@ fn is_pure_inlinable_mnemonic(m: Mnemonic) -> bool {
             | Maxsd
             | Maxps
             | Maxpd
+            | Vaddss
+            | Vaddsd
+            | Vaddps
+            | Vaddpd
+            | Vsubss
+            | Vsubsd
+            | Vsubps
+            | Vsubpd
+            | Vmulss
+            | Vmulsd
+            | Vmulps
+            | Vmulpd
+            | Vdivss
+            | Vdivsd
+            | Vdivps
+            | Vdivpd
+            | Vsqrtss
+            | Vsqrtsd
+            | Vminss
+            | Vminsd
+            | Vminps
+            | Vminpd
+            | Vmaxss
+            | Vmaxsd
+            | Vmaxps
+            | Vmaxpd
             | Xorps
             | Xorpd
             | Pxor
+            | Vxorps
+            | Vxorpd
+            | Vpxor
             | Andps
             | Andpd
             | Pand
+            | Vandps
+            | Vandpd
+            | Vpand
             | Andnps
             | Andnpd
             | Pandn
+            | Vandnps
+            | Vandnpd
+            | Vpandn
             | Orps
             | Orpd
             | Por
+            | Vorps
+            | Vorpd
+            | Vpor
             | Shufps
             | Pshufd
             | Unpcklps
@@ -214,6 +379,8 @@ fn is_pure_inlinable_mnemonic(m: Mnemonic) -> bool {
             | Ucomisd
             | Comiss
             | Comisd
+            | Vucomiss
+            | Vcomiss
     )
 }
 
@@ -224,7 +391,7 @@ pub fn extract_inlinable_leaf(target_va: u64, bytes: &[u8]) -> Option<Vec<Instru
     if bytes.is_empty() {
         return None;
     }
-    let slice = &bytes[..bytes.len().min(128)];
+    let slice = &bytes[..bytes.len().min(192)];
     let mut dec = Decoder::with_ip(64, slice, target_va, DecoderOptions::NONE);
     let mut body = Vec::with_capacity(MAX_INLINE_LEAF_INSNS);
     while dec.can_decode() {
@@ -369,11 +536,20 @@ impl Translator {
         guest_va: u64,
         bytes: &[u8],
     ) -> Result<CompiledFunction, LowerError> {
-        self.compile_function_with_opts(guest_va, bytes, |_| None, |_| false, false)
+        self.compile_function_with_summary(
+            guest_va,
+            bytes,
+            |_| None,
+            |_| false,
+            |_| CalleeRegSummary::ALL,
+            false,
+            false,
+        )
     }
 
     /// Like `compile_function`, additionally inlining short pure straight-line leaf callees
-    /// (`<= 12` instructions, zero `RSP` references, non-trapping) resolved via `resolve_callee`.
+    /// (`<= 24` instructions, zero `RSP` references, non-trapping) resolved via `resolve_callee`,
+    /// splitting cold blocks, and eliding redundant scalar SSE lane-0 insert/extract hops.
     pub fn compile_function_with_inliner<'a, F>(
         &self,
         guest_va: u64,
@@ -383,7 +559,15 @@ impl Translator {
     where
         F: FnMut(u64) -> Option<Cow<'a, [u8]>>,
     {
-        self.compile_function_with_opts(guest_va, bytes, resolve_callee, |_| false, true)
+        self.compile_function_with_summary(
+            guest_va,
+            bytes,
+            resolve_callee,
+            |_| false,
+            |_| CalleeRegSummary::ALL,
+            true,
+            true,
+        )
     }
 
     /// Full AOT/JIT compilation entry point with optional leaf inlining, intra-module direct
@@ -393,13 +577,42 @@ impl Translator {
         &self,
         guest_va: u64,
         bytes: &[u8],
-        mut resolve_callee: F,
-        mut can_direct_call: D,
+        resolve_callee: F,
+        can_direct_call: D,
         split_cold_blocks: bool,
     ) -> Result<CompiledFunction, LowerError>
     where
         F: FnMut(u64) -> Option<Cow<'a, [u8]>>,
         D: FnMut(u64) -> bool,
+    {
+        self.compile_function_with_summary(
+            guest_va,
+            bytes,
+            resolve_callee,
+            can_direct_call,
+            |_| CalleeRegSummary::ALL,
+            split_cold_blocks,
+            split_cold_blocks,
+        )
+    }
+
+    /// Full AOT/JIT compilation entry point additionally accepting whole-module interprocedural
+    /// `CalleeRegSummary` clobber masks for direct `BL` calls (eliminating redundant reloads of
+    /// callee-preserved GPR/XMM registers across intra-module calls) and scalar SSE shadow caching.
+    pub fn compile_function_with_summary<'a, F, D, S>(
+        &self,
+        guest_va: u64,
+        bytes: &[u8],
+        mut resolve_callee: F,
+        mut can_direct_call: D,
+        mut callee_summary: S,
+        split_cold_blocks: bool,
+        opt_scalar_sse: bool,
+    ) -> Result<CompiledFunction, LowerError>
+    where
+        F: FnMut(u64) -> Option<Cow<'a, [u8]>>,
+        D: FnMut(u64) -> bool,
+        S: FnMut(u64) -> CalleeRegSummary,
     {
         if bytes.is_empty() {
             return Err(LowerError::EmptyFunction(guest_va));
@@ -497,8 +710,28 @@ impl Translator {
             block_leader_ip.push(is_leader.then_some(call_ip));
         }
 
-        // Pass 1.5: Register touch masks & CFG backward flag liveness.
-        let analysis = analyze_function(&instrs, &block_leader_ip, guest_va, func_end);
+        // Pass 1.5: Register touch masks, interprocedural direct-BL clobbers & CFG backward liveness.
+        let allow_direct_bl = matches!(self.isa.triple().architecture, Architecture::Aarch64(_));
+        let mut call_clobbers: Vec<(u16, u16)> = Vec::with_capacity(instrs.len());
+        for ins in &instrs {
+            if ins.mnemonic() == Mnemonic::Call
+                && (ins.op_kind(0) == OpKind::NearBranch64
+                    || ins.op_kind(0) == OpKind::NearBranch32)
+            {
+                let t_va = ins.near_branch_target();
+                if allow_direct_bl && can_direct_call(t_va) {
+                    let s = callee_summary(t_va);
+                    // AAPCS64 has no 128-bit callee-saved SIMD registers (only low 64-bit d8..d15),
+                    // so always reload live 128-bit XMMs from GuestContext rather than forcing
+                    // Cranelift to double-spill Q registers onto the native stack.
+                    // GPRs stay in callee-saved x19..x28 across BL with zero post-call reloads!
+                    call_clobbers.push((s.clobbers_gpr | (1 << 4), 0xFFFF));
+                    continue;
+                }
+            }
+            call_clobbers.push((0xFFFF, 0xFFFF));
+        }
+        let analysis = analyze_function(&instrs, &block_leader_ip, &call_clobbers, guest_va, func_end);
 
         // Build Cranelift function: extern "C" fn(ctx: *mut GuestContext) -> u64
         let mut ctx = Context::new();
@@ -509,7 +742,6 @@ impl Translator {
         let mut fb_ctx = FunctionBuilderContext::new();
         let mut unsupported_opcodes: Vec<Mnemonic> = Vec::new();
         let mut direct_callee_vas: Vec<u64> = Vec::new();
-        let allow_direct_bl = matches!(self.isa.triple().architecture, Architecture::Aarch64(_));
         {
             let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
             let entry_block = builder.create_block();
@@ -619,9 +851,16 @@ impl Translator {
                 can_direct_call: &mut can_direct_call,
                 allow_direct_bl,
                 split_cold_blocks,
+                opt_scalar_sse,
                 direct_callee_map: HashMap::new(),
                 direct_callee_vas: &mut direct_callee_vas,
                 direct_callee_sig: None,
+                shared_propagate_blk: None,
+                shared_unwind_blk: None,
+                xmm_f32: [None; 16],
+                xmm_f64: [None; 16],
+                xmm_pending_f32: [None; 16],
+                xmm_pending_f64: [None; 16],
             };
 
             let mut idx = 0usize;
@@ -631,8 +870,10 @@ impl Translator {
                     if let Some(leader_ip) = block_leader_ip[idx] {
                         if let Some(&blk) = lowerer.block_map.get(&leader_ip) {
                             if !lowerer.terminated {
+                                lowerer.materialize_all_xmms();
                                 lowerer.builder.ins().jump(blk, &[]);
                             }
+                            lowerer.clear_all_xmm_scalars();
                             lowerer.builder.switch_to_block(blk);
                             lowerer.terminated = false;
                         }
@@ -679,6 +920,7 @@ impl Translator {
                 lowerer.cur_xmm_dirty_after = analysis.xmm_dirty_after.last().copied().unwrap_or(0);
                 lowerer.emit_tail_jump_external(caller_end_ip);
             }
+            lowerer.emit_shared_cold_exits();
 
             builder.seal_all_blocks();
             builder.finalize();
@@ -1201,6 +1443,7 @@ fn ins_flag_effects(ins: &Instruction) -> (u8, u8) {
 fn analyze_function(
     instrs: &[Instruction],
     block_leader_ip: &[Option<u64>],
+    call_clobbers: &[(u16, u16)],
     guest_va: u64,
     func_end: u64,
 ) -> FuncAnalysis {
@@ -1464,12 +1707,13 @@ fn analyze_function(
         for i in s..e {
             let m = instrs[i].mnemonic();
             if m == Mnemonic::Call {
+                let (cg, cx) = call_clobbers[i];
                 let req_g = ins_g_read[i] | gpr_dirty_before[i];
                 let req_x = ins_x_read[i] | xmm_dirty_before[i];
                 ug |= req_g & !kg;
                 ux |= req_x & !kx;
-                kg = 0xFFFF;
-                kx = 0xFFFF;
+                kg |= cg;
+                kx |= cx;
             } else {
                 let mut req_g = ins_g_read[i];
                 let mut req_x = ins_x_read[i];
@@ -1534,13 +1778,18 @@ fn analyze_function(
         let mut lg = reg_live_out_g[b];
         let mut lx = reg_live_out_x[b];
         for i in (s..e).rev() {
-            gpr_live_after[i] = lg;
-            xmm_live_after[i] = lx;
             let m = instrs[i].mnemonic();
             if m == Mnemonic::Call {
-                lg = ins_g_read[i] | gpr_dirty_before[i];
-                lx = ins_x_read[i] | xmm_dirty_before[i];
+                let (cg, cx) = call_clobbers[i];
+                gpr_live_after[i] = lg & cg;
+                xmm_live_after[i] = lx & cx;
+                let req_g = ins_g_read[i] | gpr_dirty_before[i];
+                let req_x = ins_x_read[i] | xmm_dirty_before[i];
+                lg = (lg & !cg) | req_g;
+                lx = (lx & !cx) | req_x;
             } else {
+                gpr_live_after[i] = lg;
+                xmm_live_after[i] = lx;
                 let mut req_g = ins_g_read[i];
                 let mut req_x = ins_x_read[i];
                 if matches!(m, Mnemonic::Int3 | Mnemonic::Ud2) {
@@ -1591,9 +1840,18 @@ struct Lowerer<'a, 'b> {
     can_direct_call: &'a mut dyn FnMut(u64) -> bool,
     allow_direct_bl: bool,
     split_cold_blocks: bool,
+    opt_scalar_sse: bool,
     direct_callee_map: HashMap<u64, FuncRef>,
     direct_callee_vas: &'a mut Vec<u64>,
     direct_callee_sig: Option<SigRef>,
+    /// Shared cold propagate/unwind exit blocks per function (eliminates duplicated epilogues!).
+    shared_propagate_blk: Option<cranelift_codegen::ir::Block>,
+    shared_unwind_blk: Option<cranelift_codegen::ir::Block>,
+    /// Per-basic-block scalar SSE shadow cache (avoids redundant `extractlane`/`insertlane`).
+    xmm_f32: [Option<Value>; 16],
+    xmm_f64: [Option<Value>; 16],
+    xmm_pending_f32: [Option<Value>; 16],
+    xmm_pending_f64: [Option<Value>; 16],
 }
 
 #[inline]
@@ -1606,6 +1864,45 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     fn mark_cold(&mut self, blk: cranelift_codegen::ir::Block) {
         if self.split_cold_blocks {
             self.builder.set_cold_block(blk);
+        }
+    }
+
+    fn get_or_create_shared_propagate_blk(&mut self) -> cranelift_codegen::ir::Block {
+        if let Some(b) = self.shared_propagate_blk {
+            return b;
+        }
+        let b = self.builder.create_block();
+        self.mark_cold(b);
+        self.builder.append_block_param(b, types::I64);
+        self.shared_propagate_blk = Some(b);
+        b
+    }
+
+    fn get_or_create_shared_unwind_blk(&mut self) -> cranelift_codegen::ir::Block {
+        if let Some(b) = self.shared_unwind_blk {
+            return b;
+        }
+        let b = self.builder.create_block();
+        self.mark_cold(b);
+        self.builder.append_block_param(b, types::I64);
+        self.shared_unwind_blk = Some(b);
+        b
+    }
+
+    fn emit_shared_cold_exits(&mut self) {
+        if let Some(b) = self.shared_propagate_blk.take() {
+            self.builder.switch_to_block(b);
+            let prop_ret = self.builder.block_params(b)[0];
+            self.builder.ins().return_(&[prop_ret]);
+        }
+        if let Some(b) = self.shared_unwind_blk.take() {
+            self.builder.switch_to_block(b);
+            let unw_ret = self.builder.block_params(b)[0];
+            let er_v = self.builder.ins().iconst(types::I32, ExitReason::Return as i64);
+            self.store_ctx_u32(GuestContext::OFF_EXIT_REASON, er_v);
+            self.store_ctx_u64(GuestContext::OFF_EXIT_TARGET, unw_ret);
+            self.store_ctx_u64(GuestContext::OFF_RIP, unw_ret);
+            self.builder.ins().return_(&[unw_ret]);
         }
     }
 
@@ -1685,7 +1982,119 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
     }
 
+    #[inline]
+    fn clear_xmm_scalar(&mut self, idx: usize) {
+        self.xmm_f32[idx] = None;
+        self.xmm_f64[idx] = None;
+        self.xmm_pending_f32[idx] = None;
+        self.xmm_pending_f64[idx] = None;
+    }
+
+    #[inline]
+    fn clear_all_xmm_scalars(&mut self) {
+        self.xmm_f32 = [None; 16];
+        self.xmm_f64 = [None; 16];
+        self.xmm_pending_f32 = [None; 16];
+        self.xmm_pending_f64 = [None; 16];
+    }
+
+    #[inline]
+    fn materialize_xmm(&mut self, idx: usize) {
+        if let Some(f) = self.xmm_pending_f32[idx].take() {
+            let raw = self.read_xmm_vec_raw(idx);
+            let v32 = self.vec_cast(types::F32X4, raw);
+            let updated = self.builder.ins().insertlane(v32, f, 0);
+            let v8 = self.vec_cast(types::I8X16, updated);
+            self.write_xmm_vec_raw(idx, v8);
+        } else if let Some(d) = self.xmm_pending_f64[idx].take() {
+            let raw = self.read_xmm_vec_raw(idx);
+            let v64 = self.vec_cast(types::F64X2, raw);
+            let updated = self.builder.ins().insertlane(v64, d, 0);
+            let v8 = self.vec_cast(types::I8X16, updated);
+            self.write_xmm_vec_raw(idx, v8);
+        }
+    }
+
+    #[inline]
+    fn materialize_all_xmms(&mut self) {
+        if !self.opt_scalar_sse {
+            return;
+        }
+        for i in 0..16usize {
+            if self.xmm_pending_f32[i].is_some() || self.xmm_pending_f64[i].is_some() {
+                self.materialize_xmm(i);
+            }
+        }
+    }
+
+    #[inline]
+    fn write_xmm_scalar_f32(&mut self, idx: usize, f: Value, zero_upper: bool) {
+        if !self.opt_scalar_sse {
+            if zero_upper {
+                let v = self.builder.ins().scalar_to_vector(types::F32X4, f);
+                let v8 = self.vec_cast(types::I8X16, v);
+                self.write_xmm_vec(idx, v8);
+            } else {
+                let dst = self.read_xmm_vec_as(idx, types::F32X4);
+                let r = self.builder.ins().insertlane(dst, f, 0);
+                let v8 = self.vec_cast(types::I8X16, r);
+                self.write_xmm_vec(idx, v8);
+            }
+            return;
+        }
+        if zero_upper {
+            let v = self.builder.ins().scalar_to_vector(types::F32X4, f);
+            let v8 = self.vec_cast(types::I8X16, v);
+            self.clear_xmm_scalar(idx);
+            self.write_xmm_vec_raw(idx, v8);
+            self.xmm_f32[idx] = Some(f);
+        } else {
+            if self.xmm_pending_f64[idx].is_some() {
+                self.materialize_xmm(idx);
+            }
+            self.xmm_f32[idx] = Some(f);
+            self.xmm_f64[idx] = None;
+            self.xmm_pending_f32[idx] = Some(f);
+        }
+    }
+
+    #[inline]
+    fn write_xmm_scalar_f64(&mut self, idx: usize, d: Value, zero_upper: bool) {
+        if !self.opt_scalar_sse {
+            if zero_upper {
+                let v = self.builder.ins().scalar_to_vector(types::F64X2, d);
+                let v8 = self.vec_cast(types::I8X16, v);
+                self.write_xmm_vec(idx, v8);
+            } else {
+                let dst = self.read_xmm_vec_as(idx, types::F64X2);
+                let r = self.builder.ins().insertlane(dst, d, 0);
+                let v8 = self.vec_cast(types::I8X16, r);
+                self.write_xmm_vec(idx, v8);
+            }
+            return;
+        }
+        if zero_upper {
+            let v = self.builder.ins().scalar_to_vector(types::F64X2, d);
+            let v8 = self.vec_cast(types::I8X16, v);
+            self.clear_xmm_scalar(idx);
+            self.write_xmm_vec_raw(idx, v8);
+            self.xmm_f64[idx] = Some(d);
+        } else {
+            self.xmm_pending_f32[idx] = None;
+            self.xmm_f32[idx] = None;
+            self.xmm_f64[idx] = Some(d);
+            self.xmm_pending_f64[idx] = Some(d);
+        }
+    }
+
     fn flush_masks_to_ctx(&mut self, gpr_bits: u16, xmm_bits: u16, flush_flags_mask: u8) {
+        if self.opt_scalar_sse && xmm_bits != 0 {
+            for i in 0..16usize {
+                if (xmm_bits & (1u16 << i)) != 0 {
+                    self.materialize_xmm(i);
+                }
+            }
+        }
         let trusted = MemFlags::trusted();
         for i in 0..16usize {
             if (gpr_bits & (1u16 << i)) != 0 {
@@ -1699,6 +2108,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
         for i in 0..16usize {
             if (xmm_bits & (1u16 << i)) != 0 {
+                self.clear_xmm_scalar(i);
                 if let Some(var) = self.xmm_vars[i] {
                     let v = self.builder.use_var(var);
                     self.builder
@@ -1770,6 +2180,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
         for i in 0..16usize {
             if (xmm_bits & (1u16 << i)) != 0 {
+                self.clear_xmm_scalar(i);
                 if let Some(var) = self.xmm_vars[i] {
                     let v = self
                         .builder
@@ -1864,7 +2275,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     }
 
     #[inline]
-    fn read_xmm_vec(&mut self, idx: usize) -> Value {
+    fn read_xmm_vec_raw(&mut self, idx: usize) -> Value {
         if let Some(var) = self.xmm_vars[idx] {
             self.builder.use_var(var)
         } else {
@@ -1875,7 +2286,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     }
 
     #[inline]
-    fn write_xmm_vec(&mut self, idx: usize, val: Value) {
+    fn write_xmm_vec_raw(&mut self, idx: usize, val: Value) {
         if let Some(var) = self.xmm_vars[idx] {
             self.builder.def_var(var, val);
         } else {
@@ -1883,6 +2294,22 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 .ins()
                 .store(MemFlags::trusted(), val, self.ctx_ptr, Self::xmm_off(idx));
         }
+    }
+
+    #[inline]
+    fn read_xmm_vec(&mut self, idx: usize) -> Value {
+        if self.opt_scalar_sse {
+            self.materialize_xmm(idx);
+        }
+        self.read_xmm_vec_raw(idx)
+    }
+
+    #[inline]
+    fn write_xmm_vec(&mut self, idx: usize, val: Value) {
+        if self.opt_scalar_sse {
+            self.clear_xmm_scalar(idx);
+        }
+        self.write_xmm_vec_raw(idx, val);
     }
 
     #[inline]
@@ -2210,6 +2637,20 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let ea = self.compute_ea(ins);
                 self.builder.ins().load(types::F32, MemFlags::new(), ea, 0)
             }
+            OpKind::Register if self.opt_scalar_sse => {
+                if let Some(idx) = Self::xmm_slot(ins.op_register(op)) {
+                    if let Some(f) = self.xmm_f32[idx] {
+                        return f;
+                    }
+                    let vf = self.read_xmm_vec_as(idx, types::F32X4);
+                    let f = self.builder.ins().extractlane(vf, 0);
+                    self.xmm_f32[idx] = Some(f);
+                    return f;
+                }
+                let v = self.read_op_vec(ins, op, 4);
+                let vf = self.vec_cast(types::F32X4, v);
+                self.builder.ins().extractlane(vf, 0)
+            }
             _ => {
                 let v = self.read_op_vec(ins, op, 4);
                 let vf = self.vec_cast(types::F32X4, v);
@@ -2224,6 +2665,20 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             OpKind::Memory => {
                 let ea = self.compute_ea(ins);
                 self.builder.ins().load(types::F64, MemFlags::new(), ea, 0)
+            }
+            OpKind::Register if self.opt_scalar_sse => {
+                if let Some(idx) = Self::xmm_slot(ins.op_register(op)) {
+                    if let Some(d) = self.xmm_f64[idx] {
+                        return d;
+                    }
+                    let vf = self.read_xmm_vec_as(idx, types::F64X2);
+                    let d = self.builder.ins().extractlane(vf, 0);
+                    self.xmm_f64[idx] = Some(d);
+                    return d;
+                }
+                let v = self.read_op_vec(ins, op, 8);
+                let vf = self.vec_cast(types::F64X2, v);
+                self.builder.ins().extractlane(vf, 0)
             }
             _ => {
                 let v = self.read_op_vec(ins, op, 8);
@@ -2684,6 +3139,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     }
 
     fn emit_jcc_with_cond(&mut self, ins: &Instruction, cond: Value) {
+        self.materialize_all_xmms();
+        self.clear_all_xmm_scalars();
         let target = ins.near_branch_target();
         let next_ip = ins.next_ip();
 
@@ -4113,6 +4570,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 {
                     let target = ins.near_branch_target();
                     if let Some(&blk) = self.block_map.get(&target) {
+                        self.materialize_all_xmms();
+                        self.clear_all_xmm_scalars();
                         self.builder.ins().jump(blk, &[]);
                         self.terminated = true;
                     } else {
@@ -4152,25 +4611,36 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let ret_ip = self.builder.ins().iconst(types::I64, ins.next_ip() as i64);
                 self.push_u64(ret_ip);
                 // Flush only GPRs/XMMs actually dirtied since entry/last CALL (+ CF for asm helpers)
+                self.materialize_all_xmms();
+                self.clear_all_xmm_scalars();
                 self.flush_masks_to_ctx(
                     self.cur_gpr_dirty_before,
                     self.cur_xmm_dirty_before,
                     self.flags_used & FL_CF,
                 );
 
+                let share_exits = self.split_cold_blocks;
                 let (l1_check_tail_blk, l1_tail_blk, l1_propagate_blk, slow_blk_opt, unwind_blk, cont_blk, fast_ret, er) =
                     if let Some(fref) = direct_fn {
                         let l1_check_tail_blk = self.builder.create_block();
                         let l1_tail_blk = self.builder.create_block();
-                        let l1_propagate_blk = self.builder.create_block();
-                        let unwind_blk = self.builder.create_block();
+                        let l1_propagate_blk = if share_exits {
+                            self.get_or_create_shared_propagate_blk()
+                        } else {
+                            let b = self.builder.create_block();
+                            self.builder.append_block_param(b, types::I64);
+                            b
+                        };
+                        let unwind_blk = if share_exits {
+                            self.get_or_create_shared_unwind_blk()
+                        } else {
+                            let b = self.builder.create_block();
+                            self.builder.append_block_param(b, types::I64);
+                            b
+                        };
                         let cont_blk = self.builder.create_block();
                         self.mark_cold(l1_check_tail_blk);
                         self.mark_cold(l1_tail_blk);
-                        self.mark_cold(l1_propagate_blk);
-                        self.mark_cold(unwind_blk);
-                        self.builder.append_block_param(unwind_blk, types::I64);
-                        self.builder.append_block_param(l1_propagate_blk, types::I64);
 
                         // Direct intra-module AArch64 `BL`: zero L1 lookup, zero BLR, zero miss stub!
                         let fast_call = self.builder.ins().call(fref, &[self.ctx_ptr]);
@@ -4204,18 +4674,26 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                         let l1_call_blk = self.builder.create_block();
                         let l1_check_tail_blk = self.builder.create_block();
                         let l1_tail_blk = self.builder.create_block();
-                        let l1_propagate_blk = self.builder.create_block();
+                        let l1_propagate_blk = if share_exits {
+                            self.get_or_create_shared_propagate_blk()
+                        } else {
+                            self.builder.create_block()
+                        };
                         let slow_blk = self.builder.create_block();
-                        let unwind_blk = self.builder.create_block();
+                        let unwind_blk = if share_exits {
+                            self.get_or_create_shared_unwind_blk()
+                        } else {
+                            self.builder.create_block()
+                        };
                         let cont_blk = self.builder.create_block();
                         self.mark_cold(l1_check_tail_blk);
                         self.mark_cold(l1_tail_blk);
-                        self.mark_cold(l1_propagate_blk);
                         self.mark_cold(slow_blk);
-                        self.mark_cold(unwind_blk);
                         self.builder.append_block_param(l1_call_blk, types::I64);
-                        self.builder.append_block_param(unwind_blk, types::I64);
-                        self.builder.append_block_param(l1_propagate_blk, types::I64);
+                        if !share_exits {
+                            self.builder.append_block_param(unwind_blk, types::I64);
+                            self.builder.append_block_param(l1_propagate_blk, types::I64);
+                        }
 
                         self.builder
                             .ins()
@@ -4295,10 +4773,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     .ins()
                     .brif(tail_ok, cont_blk, &[], unwind_blk, &[tail_ret]);
 
-                // Propagate Trap / Unsupported / non-local Return preserving callee's ctx.exit_reason/rip
-                self.builder.switch_to_block(l1_propagate_blk);
-                let prop_ret = self.builder.block_params(l1_propagate_blk)[0];
-                self.builder.ins().return_(&[prop_ret]);
+                if !share_exits {
+                    // Propagate Trap / Unsupported / non-local Return preserving callee's ctx.exit_reason/rip
+                    self.builder.switch_to_block(l1_propagate_blk);
+                    let prop_ret = self.builder.block_params(l1_propagate_blk)[0];
+                    self.builder.ins().return_(&[prop_ret]);
+                }
 
                 if let Some(slow_blk) = slow_blk_opt {
                     // Slow path: L1 miss or host Win32/Vulkan call -> runtime_call_guest
@@ -4326,14 +4806,16 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                         .brif(matched, cont_blk, &[], unwind_blk, &[actual_ret]);
                 }
 
-                // Unwind propagation (regs already flushed in ctx by callee/dispatcher!)
-                self.builder.switch_to_block(unwind_blk);
-                let unw_ret = self.builder.block_params(unwind_blk)[0];
-                let er_v = self.builder.ins().iconst(types::I32, ExitReason::Return as i64);
-                self.store_ctx_u32(GuestContext::OFF_EXIT_REASON, er_v);
-                self.store_ctx_u64(GuestContext::OFF_EXIT_TARGET, unw_ret);
-                self.store_ctx_u64(GuestContext::OFF_RIP, unw_ret);
-                self.builder.ins().return_(&[unw_ret]);
+                if !share_exits {
+                    // Unwind propagation (regs already flushed in ctx by callee/dispatcher!)
+                    self.builder.switch_to_block(unwind_blk);
+                    let unw_ret = self.builder.block_params(unwind_blk)[0];
+                    let er_v = self.builder.ins().iconst(types::I32, ExitReason::Return as i64);
+                    self.store_ctx_u32(GuestContext::OFF_EXIT_REASON, er_v);
+                    self.store_ctx_u64(GuestContext::OFF_EXIT_TARGET, unw_ret);
+                    self.store_ctx_u64(GuestContext::OFF_RIP, unw_ret);
+                    self.builder.ins().return_(&[unw_ret]);
+                }
 
                 // Normal return: reload ONLY registers & flags actually live after this CALL!
                 self.builder.switch_to_block(cont_blk);
@@ -4644,44 +5126,76 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
             Movss | Vmovss => {
                 if ins.op_count() == 3 {
-                    let a = self.read_op_vec_as(ins, 1, 16, types::F32X4);
                     let f = self.read_op_f32(ins, 2);
-                    let r = self.builder.ins().insertlane(a, f, 0);
-                    self.write_op_vec(ins, 0, r, 16);
+                    if self.opt_scalar_sse
+                        && ins.op_kind(0) == OpKind::Register
+                        && ins.op_kind(1) == OpKind::Register
+                        && ins.op_register(0) == ins.op_register(1)
+                    {
+                        if let Some(dst_idx) = Self::xmm_slot(ins.op_register(0)) {
+                            self.write_xmm_scalar_f32(dst_idx, f, false);
+                        }
+                    } else {
+                        let a = self.read_op_vec_as(ins, 1, 16, types::F32X4);
+                        let r = self.builder.ins().insertlane(a, f, 0);
+                        self.write_op_vec(ins, 0, r, 16);
+                        if self.opt_scalar_sse && ins.op_kind(0) == OpKind::Register {
+                            if let Some(dst_idx) = Self::xmm_slot(ins.op_register(0)) {
+                                self.xmm_f32[dst_idx] = Some(f);
+                            }
+                        }
+                    }
                 } else if ins.op_kind(0) == OpKind::Memory {
                     let f = self.read_op_f32(ins, 1);
                     let ea = self.compute_ea(ins);
                     self.builder.ins().store(MemFlags::new(), f, ea, 0);
                 } else if ins.op_kind(1) == OpKind::Memory {
                     let f = self.read_op_f32(ins, 1);
-                    let v = self.builder.ins().scalar_to_vector(types::F32X4, f);
-                    self.write_op_vec(ins, 0, v, 16);
+                    if let Some(dst_idx) = Self::xmm_slot(ins.op_register(0)) {
+                        self.write_xmm_scalar_f32(dst_idx, f, true);
+                    }
                 } else {
-                    let dst = self.read_op_vec_as(ins, 0, 16, types::F32X4);
                     let f = self.read_op_f32(ins, 1);
-                    let r = self.builder.ins().insertlane(dst, f, 0);
-                    self.write_op_vec(ins, 0, r, 16);
+                    if let Some(dst_idx) = Self::xmm_slot(ins.op_register(0)) {
+                        self.write_xmm_scalar_f32(dst_idx, f, false);
+                    }
                 }
             }
             Movsd | Vmovsd => {
                 if ins.op_count() == 3 {
-                    let a = self.read_op_vec_as(ins, 1, 16, types::F64X2);
                     let f = self.read_op_f64(ins, 2);
-                    let r = self.builder.ins().insertlane(a, f, 0);
-                    self.write_op_vec(ins, 0, r, 16);
+                    if self.opt_scalar_sse
+                        && ins.op_kind(0) == OpKind::Register
+                        && ins.op_kind(1) == OpKind::Register
+                        && ins.op_register(0) == ins.op_register(1)
+                    {
+                        if let Some(dst_idx) = Self::xmm_slot(ins.op_register(0)) {
+                            self.write_xmm_scalar_f64(dst_idx, f, false);
+                        }
+                    } else {
+                        let a = self.read_op_vec_as(ins, 1, 16, types::F64X2);
+                        let r = self.builder.ins().insertlane(a, f, 0);
+                        self.write_op_vec(ins, 0, r, 16);
+                        if self.opt_scalar_sse && ins.op_kind(0) == OpKind::Register {
+                            if let Some(dst_idx) = Self::xmm_slot(ins.op_register(0)) {
+                                self.xmm_f64[dst_idx] = Some(f);
+                            }
+                        }
+                    }
                 } else if ins.op_kind(0) == OpKind::Memory {
                     let f = self.read_op_f64(ins, 1);
                     let ea = self.compute_ea(ins);
                     self.builder.ins().store(MemFlags::new(), f, ea, 0);
                 } else if ins.op_kind(1) == OpKind::Memory {
                     let f = self.read_op_f64(ins, 1);
-                    let v = self.builder.ins().scalar_to_vector(types::F64X2, f);
-                    self.write_op_vec(ins, 0, v, 16);
+                    if let Some(dst_idx) = Self::xmm_slot(ins.op_register(0)) {
+                        self.write_xmm_scalar_f64(dst_idx, f, true);
+                    }
                 } else {
-                    let dst = self.read_op_vec_as(ins, 0, 16, types::F64X2);
                     let f = self.read_op_f64(ins, 1);
-                    let r = self.builder.ins().insertlane(dst, f, 0);
-                    self.write_op_vec(ins, 0, r, 16);
+                    if let Some(dst_idx) = Self::xmm_slot(ins.op_register(0)) {
+                        self.write_xmm_scalar_f64(dst_idx, f, false);
+                    }
                 }
             }
             Movd | Vmovd => {
@@ -4832,42 +5346,98 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 self.write_op_vec(ins, 0, r, 16);
             }
 
-            // SSE / VEX-128 scalar FP (stay directly in NEON registers, zero GPR hops!)
+            // SSE / VEX-128 scalar FP (stay directly in NEON scalar registers via deferred lane-0 write!)
             Addss | Subss | Mulss | Divss | Minss | Maxss | Sqrtss | Vaddss | Vsubss | Vmulss
             | Vdivss | Vminss | Vmaxss | Vsqrtss => {
                 let (lhs_op, rhs_op) = if ins.op_count() == 3 { (1, 2) } else { (0, 1) };
-                let dst_v = self.read_op_vec_as(ins, lhs_op, 16, types::F32X4);
-                let fa = self.builder.ins().extractlane(dst_v, 0);
-                let fb = self.read_op_f32(ins, rhs_op);
-                let fr = match m {
-                    Addss | Vaddss => self.builder.ins().fadd(fa, fb),
-                    Subss | Vsubss => self.builder.ins().fsub(fa, fb),
-                    Mulss | Vmulss => self.builder.ins().fmul(fa, fb),
-                    Divss | Vdivss => self.builder.ins().fdiv(fa, fb),
-                    Minss | Vminss => self.builder.ins().fmin(fa, fb),
-                    Maxss | Vmaxss => self.builder.ins().fmax(fa, fb),
-                    _ => self.builder.ins().sqrt(fb),
-                };
-                let res = self.builder.ins().insertlane(dst_v, fr, 0);
-                self.write_op_vec(ins, 0, res, 16);
+                let same_dst_lhs = ins.op_kind(0) == OpKind::Register
+                    && ins.op_kind(lhs_op) == OpKind::Register
+                    && ins.op_register(0) == ins.op_register(lhs_op);
+                if self.opt_scalar_sse && same_dst_lhs {
+                    let fb = self.read_op_f32(ins, rhs_op);
+                    let fr = if matches!(m, Sqrtss | Vsqrtss) {
+                        self.builder.ins().sqrt(fb)
+                    } else {
+                        let fa = self.read_op_f32(ins, lhs_op);
+                        match m {
+                            Addss | Vaddss => self.builder.ins().fadd(fa, fb),
+                            Subss | Vsubss => self.builder.ins().fsub(fa, fb),
+                            Mulss | Vmulss => self.builder.ins().fmul(fa, fb),
+                            Divss | Vdivss => self.builder.ins().fdiv(fa, fb),
+                            Minss | Vminss => self.builder.ins().fmin(fa, fb),
+                            _ => self.builder.ins().fmax(fa, fb),
+                        }
+                    };
+                    if let Some(dst_idx) = Self::xmm_slot(ins.op_register(0)) {
+                        self.write_xmm_scalar_f32(dst_idx, fr, false);
+                    }
+                } else {
+                    let dst_v = self.read_op_vec_as(ins, lhs_op, 16, types::F32X4);
+                    let fa = self.builder.ins().extractlane(dst_v, 0);
+                    let fb = self.read_op_f32(ins, rhs_op);
+                    let fr = match m {
+                        Addss | Vaddss => self.builder.ins().fadd(fa, fb),
+                        Subss | Vsubss => self.builder.ins().fsub(fa, fb),
+                        Mulss | Vmulss => self.builder.ins().fmul(fa, fb),
+                        Divss | Vdivss => self.builder.ins().fdiv(fa, fb),
+                        Minss | Vminss => self.builder.ins().fmin(fa, fb),
+                        Maxss | Vmaxss => self.builder.ins().fmax(fa, fb),
+                        _ => self.builder.ins().sqrt(fb),
+                    };
+                    let res = self.builder.ins().insertlane(dst_v, fr, 0);
+                    self.write_op_vec(ins, 0, res, 16);
+                    if self.opt_scalar_sse && ins.op_kind(0) == OpKind::Register {
+                        if let Some(dst_idx) = Self::xmm_slot(ins.op_register(0)) {
+                            self.xmm_f32[dst_idx] = Some(fr);
+                        }
+                    }
+                }
             }
             Addsd | Subsd | Mulsd | Divsd | Minsd | Maxsd | Sqrtsd | Vaddsd | Vsubsd | Vmulsd
             | Vdivsd | Vminsd | Vmaxsd | Vsqrtsd => {
                 let (lhs_op, rhs_op) = if ins.op_count() == 3 { (1, 2) } else { (0, 1) };
-                let dst_v = self.read_op_vec_as(ins, lhs_op, 16, types::F64X2);
-                let fa = self.builder.ins().extractlane(dst_v, 0);
-                let fb = self.read_op_f64(ins, rhs_op);
-                let fr = match m {
-                    Addsd | Vaddsd => self.builder.ins().fadd(fa, fb),
-                    Subsd | Vsubsd => self.builder.ins().fsub(fa, fb),
-                    Mulsd | Vmulsd => self.builder.ins().fmul(fa, fb),
-                    Divsd | Vdivsd => self.builder.ins().fdiv(fa, fb),
-                    Minsd | Vminsd => self.builder.ins().fmin(fa, fb),
-                    Maxsd | Vmaxsd => self.builder.ins().fmax(fa, fb),
-                    _ => self.builder.ins().sqrt(fb),
-                };
-                let res = self.builder.ins().insertlane(dst_v, fr, 0);
-                self.write_op_vec(ins, 0, res, 16);
+                let same_dst_lhs = ins.op_kind(0) == OpKind::Register
+                    && ins.op_kind(lhs_op) == OpKind::Register
+                    && ins.op_register(0) == ins.op_register(lhs_op);
+                if self.opt_scalar_sse && same_dst_lhs {
+                    let fb = self.read_op_f64(ins, rhs_op);
+                    let fr = if matches!(m, Sqrtsd | Vsqrtsd) {
+                        self.builder.ins().sqrt(fb)
+                    } else {
+                        let fa = self.read_op_f64(ins, lhs_op);
+                        match m {
+                            Addsd | Vaddsd => self.builder.ins().fadd(fa, fb),
+                            Subsd | Vsubsd => self.builder.ins().fsub(fa, fb),
+                            Mulsd | Vmulsd => self.builder.ins().fmul(fa, fb),
+                            Divsd | Vdivsd => self.builder.ins().fdiv(fa, fb),
+                            Minsd | Vminsd => self.builder.ins().fmin(fa, fb),
+                            _ => self.builder.ins().fmax(fa, fb),
+                        }
+                    };
+                    if let Some(dst_idx) = Self::xmm_slot(ins.op_register(0)) {
+                        self.write_xmm_scalar_f64(dst_idx, fr, false);
+                    }
+                } else {
+                    let dst_v = self.read_op_vec_as(ins, lhs_op, 16, types::F64X2);
+                    let fa = self.builder.ins().extractlane(dst_v, 0);
+                    let fb = self.read_op_f64(ins, rhs_op);
+                    let fr = match m {
+                        Addsd | Vaddsd => self.builder.ins().fadd(fa, fb),
+                        Subsd | Vsubsd => self.builder.ins().fsub(fa, fb),
+                        Mulsd | Vmulsd => self.builder.ins().fmul(fa, fb),
+                        Divsd | Vdivsd => self.builder.ins().fdiv(fa, fb),
+                        Minsd | Vminsd => self.builder.ins().fmin(fa, fb),
+                        Maxsd | Vmaxsd => self.builder.ins().fmax(fa, fb),
+                        _ => self.builder.ins().sqrt(fb),
+                    };
+                    let res = self.builder.ins().insertlane(dst_v, fr, 0);
+                    self.write_op_vec(ins, 0, res, 16);
+                    if self.opt_scalar_sse && ins.op_kind(0) == OpKind::Register {
+                        if let Some(dst_idx) = Self::xmm_slot(ins.op_register(0)) {
+                            self.xmm_f64[dst_idx] = Some(fr);
+                        }
+                    }
+                }
             }
 
             // Packed 4×f32 / 2×f64 — SINGLE 128-bit NEON instruction!!
@@ -4928,18 +5498,18 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let src_raw = self.read_op_int(ins, 1, w);
                 let src = self.sign_extend_from_width(src_raw, w);
                 let f = self.builder.ins().fcvt_from_sint(types::F32, src);
-                let dst = self.read_op_vec_as(ins, 0, 16, types::F32X4);
-                let res = self.builder.ins().insertlane(dst, f, 0);
-                self.write_op_vec(ins, 0, res, 16);
+                if let Some(dst_idx) = Self::xmm_slot(ins.op_register(0)) {
+                    self.write_xmm_scalar_f32(dst_idx, f, false);
+                }
             }
             Cvtsi2sd => {
                 let w = self.op_byte_width(ins, 1);
                 let src_raw = self.read_op_int(ins, 1, w);
                 let src = self.sign_extend_from_width(src_raw, w);
                 let f = self.builder.ins().fcvt_from_sint(types::F64, src);
-                let dst = self.read_op_vec_as(ins, 0, 16, types::F64X2);
-                let res = self.builder.ins().insertlane(dst, f, 0);
-                self.write_op_vec(ins, 0, res, 16);
+                if let Some(dst_idx) = Self::xmm_slot(ins.op_register(0)) {
+                    self.write_xmm_scalar_f64(dst_idx, f, false);
+                }
             }
             Cvttss2si | Cvtss2si => {
                 let dst_w = self.op_byte_width(ins, 0);
@@ -4966,16 +5536,16 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             Cvtss2sd => {
                 let f32v = self.read_op_f32(ins, 1);
                 let f64v = self.builder.ins().fpromote(types::F64, f32v);
-                let dst = self.read_op_vec_as(ins, 0, 16, types::F64X2);
-                let res = self.builder.ins().insertlane(dst, f64v, 0);
-                self.write_op_vec(ins, 0, res, 16);
+                if let Some(dst_idx) = Self::xmm_slot(ins.op_register(0)) {
+                    self.write_xmm_scalar_f64(dst_idx, f64v, false);
+                }
             }
             Cvtsd2ss => {
                 let f64v = self.read_op_f64(ins, 1);
                 let f32v = self.builder.ins().fdemote(types::F32, f64v);
-                let dst = self.read_op_vec_as(ins, 0, 16, types::F32X4);
-                let res = self.builder.ins().insertlane(dst, f32v, 0);
-                self.write_op_vec(ins, 0, res, 16);
+                if let Some(dst_idx) = Self::xmm_slot(ins.op_register(0)) {
+                    self.write_xmm_scalar_f32(dst_idx, f32v, false);
+                }
             }
             Cvtps2pd | Vcvtps2pd => {
                 let vf = self.read_op_vec_as(ins, 1, 8, types::F32X4);

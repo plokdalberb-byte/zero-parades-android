@@ -1740,7 +1740,7 @@ fn initialize_tuned(
         .map_err(|e| e.to_string())?;
 
     // Compute deterministic signature from loaded core modules + exact bases so disk cache auto-invalidates on changes
-    let mut disk_cache_sig: u64 = 0x5A50_4A49_5436_0001;
+    let mut disk_cache_sig: u64 = 0x5A50_4A49_5437_0002;
     for m in &modules.modules {
         disk_cache_sig = disk_cache_sig
             .wrapping_mul(0x0000_0100_0000_01B3)
@@ -1766,6 +1766,7 @@ fn initialize_tuned(
                 ));
             }
         }
+        hs.advise_hot_prefix(24 * 1024 * 1024);
     }
 
     // Load AOT v5 bundle (ZPAOT005) for matching fixed-VA modules and stash plugin bundles for lazy DLL loads.
@@ -1848,14 +1849,25 @@ fn initialize_tuned(
     // Load persistent on-device disk JIT cache (ZPJIT005)
     let disk_cache_path = cache_dir.join("jit_cache_v5.bin");
     let mut aot_profile = profile::Profile::create(&save_dir, &modules);
-    let disk=if mode>=3 && flags&128!=0 {disk::Disk::open(&disk_cache_path,disk_cache_sig,&jit,lazy_aot.as_ref())}else{None};
-    if disk.is_none(){ match jit.stream_disk_cache(&disk_cache_path, disk_cache_sig, |va| {
-        if let Some(p) = &mut aot_profile { p.record(va); }
-    }) {
-        Ok(n) => android_log(&format!("[jit-disk] Loaded {n} cached ARM64 funcs")),
-        Err(e) => android_log(&format!("[jit-disk] Failed loading disk cache: {e}")),
-    }
-
+    let disk = if mode >= 3 && flags & 128 != 0 {
+        disk::Disk::open(&disk_cache_path, disk_cache_sig, &jit, lazy_aot.as_ref(), hot_so.as_ref())
+    } else {
+        None
+    };
+    if disk.is_none() {
+        match jit.stream_disk_cache_filtered(
+            &disk_cache_path,
+            disk_cache_sig,
+            |va| hot_so.as_ref().is_some_and(|h| h.contains(va)),
+            |va| {
+                if let Some(p) = &mut aot_profile {
+                    p.record(va);
+                }
+            },
+        ) {
+            Ok(n) => android_log(&format!("[jit-disk] Loaded {n} cached ARM64 funcs")),
+            Err(e) => android_log(&format!("[jit-disk] Failed loading disk cache: {e}")),
+        }
     }
     if let Some(p) = &mut aot_profile {p.flush();}
     let world_code=if world.turbo_runtime && matches!(target,TargetArch::AArch64Android) {
@@ -2255,6 +2267,14 @@ pub fn start_guest_game(rt: &Arc<RuntimeState>) -> String {
                     );
                     android_log(&msg);
                     rt_diag.world.adaptive.append_log_line(&rt_diag, &msg);
+                    if avail_mb >= 900
+                        && !rt_diag.memory_pressure.load(Ordering::Relaxed)
+                        && rt_diag.world.adaptive.idle()
+                    {
+                        if let Some(ref hs) = rt_diag.hot_so {
+                            hs.advise_hot_prefix(20 * 1024 * 1024);
+                        }
+                    }
                 }
                 // Only parse /proc/self/smaps while standing still (idle) and at most once every 2 minutes:
                 // walking all VMA PTEs holds kernel mmap_read_lock for ~150-200ms and causes preempt spikes if run mid-walk.

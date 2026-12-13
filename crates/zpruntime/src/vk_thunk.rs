@@ -1638,12 +1638,15 @@ impl VulkanThunk {
                     let mut call_a = a;
                     let original = ci;
                     let mut names = Vec::new();
-                    let mut enabled = self.cap30.load(Ordering::Relaxed)
-                        && unsafe { display::request(self, phys_dev, &mut ci, &mut names) };
+                    let mut dt_status = if self.cap30.load(Ordering::Relaxed) {
+                        unsafe { display::request(self, phys_dev, &mut ci, &mut names) }
+                    } else {
+                        display::RequestStatus::Unavailable
+                    };
                     call_a[1] = ci.as_ptr() as u64;
                     let mut res = unsafe { self.call_real("vkCreateDevice", &call_a)? };
-                    if enabled && res as i32 == -7 {
-                        enabled = false;
+                    if dt_status == display::RequestStatus::Added && res as i32 == -7 {
+                        dt_status = display::RequestStatus::Unavailable;
                         call_a[1] = original.as_ptr() as u64;
                         res = unsafe { self.call_real("vkCreateDevice", &call_a)? };
                     }
@@ -1657,8 +1660,9 @@ impl VulkanThunk {
                     if (res as i32) == 0 && dev != 0 {
                         self.physical.store(phys_dev, Ordering::Release);
                         self.vk_device.store(dev, Ordering::Release);
-                        if enabled {
+                        if dt_status != display::RequestStatus::Unavailable {
                             unsafe { self.display.lock().bind(dev, self.real_get_device_proc) };
+                            (self.log_fn)(&format!("[display8] bound VK_GOOGLE_display_timing ({:?})", dt_status));
                         } else {
                             self.display.lock().reset();
                         }
@@ -2756,7 +2760,7 @@ impl VulkanThunk {
                             adpf::report_frame_duration_ns(
                                 frame_ns.saturating_sub(slept),
                                 ptid,
-                                if capped { period as i64 } else { 16_666_667 },
+                                if capped { period as i64 } else { 22_222_222 },
                                 self.log_fn,
                             );
                         }

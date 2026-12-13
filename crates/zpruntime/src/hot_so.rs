@@ -182,6 +182,51 @@ impl HotCodeSo {
         meta.record_count
     }
 
+    /// Returns true if `guest_va` is covered by an activated module in `libzphot.so`.
+    #[inline]
+    pub fn contains(&self, guest_va: u64) -> bool {
+        let active = self.active.read();
+        let Some(m) = active
+            .iter()
+            .find(|m| guest_va.wrapping_sub(m.base) < m.image_size)
+        else {
+            return false;
+        };
+        let rva = (guest_va - m.base) as u32;
+        let mut lo = 0usize;
+        let mut hi = m.record_count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let off = self.records_offset + (m.first_record + mid) * RECORD_LEN;
+            let rec_rva = le_u32(self.index_bytes, off);
+            match rec_rva.cmp(&rva) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return true,
+            }
+        }
+        false
+    }
+
+    /// Gently asks the kernel to read-ahead the hot-first prefix of `.text.zphot` (clean
+    /// file-backed `r-xp` pages; never locks RAM and can be dropped under pressure).
+    #[cfg(target_os = "android")]
+    pub fn advise_hot_prefix(&self, max_bytes: usize) {
+        let len = self.code_len.min(max_bytes);
+        if self.code_base != 0 && len >= 4096 {
+            unsafe {
+                libc::madvise(
+                    self.code_base as *mut libc::c_void,
+                    len,
+                    libc::MADV_WILLNEED,
+                );
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn advise_hot_prefix(&self, _max_bytes: usize) {}
+
     /// Lock-free O(log N) lookup returning a direct `CompiledFnPtr` inside `libzphot.so`'s RO `.text`.
     #[inline]
     pub fn lookup(&self, guest_va: u64) -> Option<CompiledFnPtr> {
@@ -261,6 +306,10 @@ mod tests {
             hot.activate_module("unityplayer.dll", 0x1122_3344_5566_7788, 0x18000_0000),
             2
         );
+        assert!(hot.contains(0x18000_1000));
+        assert!(hot.contains(0x18000_2400));
+        assert!(!hot.contains(0x18000_1500));
+        assert_eq!(hot.hits.load(Ordering::Relaxed), 0);
         assert_eq!(hot.lookup(0x18000_1000).unwrap() as usize, fake_code_base);
         assert_eq!(hot.lookup(0x18000_2400).unwrap() as usize, fake_code_base + 16);
         assert!(hot.lookup(0x18000_1500).is_none());

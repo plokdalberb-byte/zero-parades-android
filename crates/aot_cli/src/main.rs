@@ -8,7 +8,10 @@ use std::time::Instant;
 use iced_x86::Mnemonic;
 use pe_loader::ParsedPe64;
 use rayon::prelude::*;
-use rejit_x64::{AotBundle, AotFuncRecord, AotModuleBundle, TargetArch, Translator};
+use rejit_x64::{
+    summarize_function_regs, AotBundle, AotFuncRecord, AotModuleBundle, CalleeRegSummary,
+    TargetArch, Translator,
+};
 
 /// GameAssembly.dll RVAs intercepted by zpruntime hooks — never inline or direct-BL these during AOT.
 const GAME_ASSEMBLY_EXCLUDED_RVAS: &[u32] = &[
@@ -282,6 +285,81 @@ fn main() {
             HashSet::new()
         };
 
+        // Whole-module interprocedural register-clobber fixed-point over direct-BL targets!
+        // Any indirect/external/excluded call conservatively propagates `CalleeRegSummary::ALL`.
+        let callee_summaries: HashMap<u64, CalleeRegSummary> = if use_direct_bl {
+            let raw_list: Vec<(u64, _)> = funcs_slice
+                .par_iter()
+                .filter_map(|&(begin_rva, end_rva)| {
+                    let va = expected_base.wrapping_add(begin_rva as u64);
+                    if !direct_targets.contains(&va) {
+                        return None;
+                    }
+                    let bytes = &relocated_img[begin_rva as usize..end_rva as usize];
+                    Some((va, summarize_function_regs(va, bytes)))
+                })
+                .collect();
+            let mut va_to_idx: HashMap<u64, usize> = HashMap::with_capacity(raw_list.len());
+            for (idx, &(va, _)) in raw_list.iter().enumerate() {
+                va_to_idx.insert(va, idx);
+            }
+            let mut sums: Vec<CalleeRegSummary> = Vec::with_capacity(raw_list.len());
+            let mut edges: Vec<Vec<usize>> = Vec::with_capacity(raw_list.len());
+            for (_, r) in &raw_list {
+                let mut unknown = r.has_unknown;
+                let mut e = Vec::new();
+                for &t_va in &r.direct_callees {
+                    if let Some(&ti) = va_to_idx.get(&t_va) {
+                        e.push(ti);
+                    } else {
+                        unknown = true;
+                    }
+                }
+                if unknown {
+                    sums.push(CalleeRegSummary::ALL);
+                    edges.push(Vec::new());
+                } else {
+                    sums.push(CalleeRegSummary {
+                        clobbers_gpr: r.local_gpr_write | (1 << 4),
+                        clobbers_xmm: r.local_xmm_write,
+                    });
+                    edges.push(e);
+                }
+            }
+            for _ in 0..24 {
+                let mut changed = false;
+                for idx in 0..sums.len() {
+                    let cur = sums[idx];
+                    if cur == CalleeRegSummary::ALL {
+                        continue;
+                    }
+                    let mut ng = cur.clobbers_gpr;
+                    let mut nx = cur.clobbers_xmm;
+                    for &ti in &edges[idx] {
+                        ng |= sums[ti].clobbers_gpr;
+                        nx |= sums[ti].clobbers_xmm;
+                    }
+                    if ng != cur.clobbers_gpr || nx != cur.clobbers_xmm {
+                        sums[idx] = CalleeRegSummary {
+                            clobbers_gpr: ng,
+                            clobbers_xmm: nx,
+                        };
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            let mut out = HashMap::with_capacity(raw_list.len());
+            for ((va, _), s) in raw_list.into_iter().zip(sums.into_iter()) {
+                out.insert(va, s);
+            }
+            out
+        } else {
+            HashMap::new()
+        };
+
         let compile_one = |begin_rva: u32, end_rva: u32, allowed_direct: &HashSet<u64>| {
             let start = begin_rva as usize;
             let end = end_rva as usize;
@@ -308,15 +386,22 @@ fn main() {
                     .map(|&(_, e)| e)?;
                 let s = rva as usize;
                 let limit = (sec_end as usize).min(relocated_img.len());
-                let stop = (s + 128).min(limit);
+                let stop = (s + 192).min(limit);
                 (stop > s).then_some(Cow::Borrowed(&relocated_img[s..stop]))
             };
             let compiled = if use_direct_bl {
-                translator.compile_function_with_opts(
+                translator.compile_function_with_summary(
                     guest_va,
                     bytes,
                     resolve_leaf,
                     |t_va| allowed_direct.contains(&t_va),
+                    |t_va| {
+                        callee_summaries
+                            .get(&t_va)
+                            .copied()
+                            .unwrap_or(CalleeRegSummary::ALL)
+                    },
+                    true,
                     true,
                 )
             } else if inline_leaves {

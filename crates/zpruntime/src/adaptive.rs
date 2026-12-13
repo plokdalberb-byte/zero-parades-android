@@ -227,7 +227,8 @@ impl Adaptive {
         let us = if fps > 0 {
             1_000_000u64 / (fps.clamp(24, 60) as u64)
         } else {
-            33_333
+            // Unlimited mode aligns with ADPF 45 FPS target (22.22ms) instead of 30 FPS.
+            22_222
         };
         self.target_frame_us.store(us, Relaxed);
     }

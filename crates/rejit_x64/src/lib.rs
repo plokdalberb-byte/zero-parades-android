@@ -16,7 +16,10 @@ pub use context::{
     l1_index, ExitReason, GuestContext, HostCallbacks, DEFAULT_CALLBACKS, L1_CACHE_MASK,
     L1_CACHE_SIZE, L1_MAX_TAIL_DEPTH, L1_SET_BYTES_SHIFT, L1_SET_U64S, L1_WAYS,
 };
-pub use lower::{CompiledFunction, LowerError, TargetArch, Translator};
+pub use lower::{
+    summarize_function_regs, CalleeRegSummary, CompiledFunction, LowerError, RawFuncRegSummary,
+    TargetArch, Translator,
+};
 
 #[derive(Default)]
 struct FastU64Hasher(u64);
@@ -248,13 +251,30 @@ impl JitEngine {
     }
 
     /// Called during startup, before guest threads can execute.
-    pub fn stream_disk_cache(&self, path: &std::path::Path, signature: u64, mut on_load: impl FnMut(u64)) -> Result<usize, AotError> {
+    pub fn stream_disk_cache(
+        &self,
+        path: &std::path::Path,
+        signature: u64,
+        mut on_load: impl FnMut(u64),
+    ) -> Result<usize, AotError> {
+        self.stream_disk_cache_filtered(path, signature, |_| false, |va| on_load(va))
+    }
+
+    /// Like `stream_disk_cache`, skipping any guest VA for which `skip(va)` returns true
+    /// (e.g., functions already provided by clean RO `libzphot.so`).
+    pub fn stream_disk_cache_filtered(
+        &self,
+        path: &std::path::Path,
+        signature: u64,
+        mut skip: impl FnMut(u64) -> bool,
+        mut on_load: impl FnMut(u64),
+    ) -> Result<usize, AotError> {
         let mut loaded = 0;
         let mut cache = self.code_cache.write();
         let mut arena = self.arena.lock();
         aot::stream_disk_jit_cache(path, signature, |va, code| {
             on_load(va);
-            if !cache.contains_key(&va) {
+            if !skip(va) && !cache.contains_key(&va) {
                 let ptr = arena.emit(code)?;
                 let f: CompiledFnPtr = unsafe { core::mem::transmute(ptr) };
                 cache.insert(va, f);
@@ -1378,8 +1398,8 @@ mod tests {
         assert!(lower::extract_inlinable_leaf(0x1000, &[0xF0, 0x83, 0x01, 0x01, 0xC3]).is_none());
         //    - contains trapping integer `div ecx; ret`
         assert!(lower::extract_inlinable_leaf(0x1000, &[0xF7, 0xF1, 0xC3]).is_none());
-        //    - > 12 instructions before ret
-        let mut long_leaf = vec![0x90u8; 13];
+        //    - > 24 instructions before ret
+        let mut long_leaf = vec![0x90u8; 25];
         long_leaf.push(0xC3);
         assert!(lower::extract_inlinable_leaf(0x1000, &long_leaf).is_none());
 
@@ -1545,6 +1565,180 @@ mod tests {
             "direct BL should shrink code: direct={} base={}",
             direct.code.len(),
             base.code.len()
+        );
+    }
+
+    #[test]
+    fn test_scalar_sse_shadow_cache_bit_exact() {
+        let tr = Translator::new(TargetArch::HostNative).unwrap();
+        let va = 0x18000_5000u64;
+        // Function testing scalar f32/f64 chains, reg-to-reg movss upper-lane preservation,
+        // f32<->f64 conversions, and branch boundary materialization:
+        //   movss xmm0, [rcx]          ; f3 0f 10 01        (zeros upper 96 bits)
+        //   mulss xmm0, [rcx+4]        ; f3 0f 59 41 04     (deferred scalar f32)
+        //   addss xmm0, [rcx+8]        ; f3 0f 58 41 08     (deferred scalar f32)
+        //   movss xmm1, xmm0           ; f3 0f 10 c8        (MUST preserve xmm1 upper 96 bits!)
+        //   subss xmm1, [rcx+12]       ; f3 0f 5c 49 0c     (deferred scalar f32 on xmm1)
+        //   movss [rdx], xmm1          ; f3 0f 11 0a        (store lane 0)
+        //   cvtss2sd xmm2, xmm1        ; f3 0f 5a d1        (preserves xmm2 upper 64 bits!)
+        //   addsd xmm2, [rcx+16]       ; f2 0f 58 51 10     (deferred scalar f64)
+        //   cvtsd2ss xmm3, xmm2        ; f2 0f 5a da        (preserves xmm3 upper 96 bits!)
+        //   movss [rdx+4], xmm3        ; f3 0f 11 5a 04
+        //   test r8d, r8d              ; 45 85 c0
+        //   je +5                      ; 74 05
+        //   addss xmm0, [rcx+4]        ; f3 0f 58 41 04
+        //   ret                        ; c3
+        let code: &[u8] = &[
+            0xf3, 0x0f, 0x10, 0x01,
+            0xf3, 0x0f, 0x59, 0x41, 0x04,
+            0xf3, 0x0f, 0x58, 0x41, 0x08,
+            0xf3, 0x0f, 0x10, 0xc8,
+            0xf3, 0x0f, 0x5c, 0x49, 0x0c,
+            0xf3, 0x0f, 0x11, 0x0a,
+            0xf3, 0x0f, 0x5a, 0xd1,
+            0xf2, 0x0f, 0x58, 0x51, 0x10,
+            0xf2, 0x0f, 0x5a, 0xda,
+            0xf3, 0x0f, 0x11, 0x5a, 0x04,
+            0x45, 0x85, 0xc0,
+            0x74, 0x05,
+            0xf3, 0x0f, 0x58, 0x41, 0x04,
+            0xc3,
+        ];
+
+        let cf_ref = tr
+            .compile_function_with_summary(va, code, |_| None, |_| false, |_| CalleeRegSummary::ALL, false, false)
+            .unwrap();
+        let cf_opt = tr
+            .compile_function_with_summary(va, code, |_| None, |_| false, |_| CalleeRegSummary::ALL, true, true)
+            .unwrap();
+        assert!(cf_ref.unsupported_opcodes.is_empty());
+        assert!(cf_opt.unsupported_opcodes.is_empty());
+
+        let eng_ref = JitEngine::new(TargetArch::HostNative, 0x100000).unwrap();
+        let eng_opt = JitEngine::new(TargetArch::HostNative, 0x100000).unwrap();
+        let f_ref = eng_ref.register_native_stub(va, &cf_ref.code).unwrap();
+        let f_opt = eng_opt.register_native_stub(va, &cf_opt.code).unwrap();
+
+        #[repr(C, align(16))]
+        struct InBuf { a: f32, b: f32, c: f32, d: f32, e: f64 }
+        let inp = InBuf { a: 3.5, b: -2.25, c: 10.75, d: 1.5, e: 0.125 };
+
+        for r8 in [0u64, 1u64] {
+            let mut out1 = [0f32; 4];
+            let mut out2 = [0f32; 4];
+            let mut s1 = [0u64; 16];
+            let mut s2 = [0u64; 16];
+            s1[8] = 0xCAFE_1234;
+            s2[8] = 0xCAFE_1234;
+            let mut c1 = GuestContext::new(&DEFAULT_CALLBACKS);
+            let mut c2 = GuestContext::new(&DEFAULT_CALLBACKS);
+            for c in [&mut c1, &mut c2] {
+                c.regs[1] = &inp as *const _ as u64;
+                c.regs[8] = r8;
+                // Seed distinct upper lanes in xmm0..xmm3 to verify exact bit preservation!
+                c.xmm[0] = [0xAAAA_BBBB_CCCC_DDDD, 0x1111_2222_3333_4444];
+                c.xmm[1] = [0xDEAD_BEEF_1234_5678, 0x9988_7766_5544_3322];
+                c.xmm[2] = [0x0102_0304_0506_0708, 0xFACE_B00C_C0DE_F00D];
+                c.xmm[3] = [0x7777_8888_9999_AAAA, 0xBBBB_CCCC_DDDD_EEEE];
+            }
+            c1.regs[2] = out1.as_mut_ptr() as u64;
+            c2.regs[2] = out2.as_mut_ptr() as u64;
+            c1.regs[4] = unsafe { s1.as_mut_ptr().add(8) } as u64;
+            c2.regs[4] = unsafe { s2.as_mut_ptr().add(8) } as u64;
+
+            assert_eq!(f_ref(&mut c1), 0xCAFE_1234);
+            assert_eq!(f_opt(&mut c2), 0xCAFE_1234);
+            assert_eq!(out1, out2);
+            assert_eq!(c1.xmm, c2.xmm, "scalar SSE shadow cache must preserve all 128 bits identically");
+        }
+
+        // Verify AArch64 code shrinks with scalar SSE shadow cache enabled!
+        let tr_arm = Translator::new(TargetArch::AArch64Android).unwrap();
+        let arm_ref = tr_arm
+            .compile_function_with_summary(va, code, |_| None, |_| false, |_| CalleeRegSummary::ALL, false, false)
+            .unwrap();
+        let arm_opt = tr_arm
+            .compile_function_with_summary(va, code, |_| None, |_| false, |_| CalleeRegSummary::ALL, false, true)
+            .unwrap();
+        assert!(
+            arm_opt.code.len() < arm_ref.code.len(),
+            "scalar SSE cache should shrink AArch64 code: opt={} ref={}",
+            arm_opt.code.len(),
+            arm_ref.code.len()
+        );
+    }
+
+    #[test]
+    fn test_aarch64_interprocedural_clobber_summary() {
+        // Pure leaf callee: only writes RAX and XMM0 (plus RSP on ret).
+        let callee_va = 0x18000_9000u64;
+        let callee_bytes: &[u8] = &[
+            0x48, 0x8d, 0x41, 0x01,       // lea rax, [rcx+1]
+            0xf3, 0x0f, 0x58, 0xc1,       // addss xmm0, xmm1
+            0xc3,                         // ret
+        ];
+        let raw = summarize_function_regs(callee_va, callee_bytes);
+        assert!(!raw.has_unknown);
+        assert!(raw.direct_callees.is_empty());
+        assert_eq!(raw.local_gpr_write, (1 << 0) | (1 << 4));
+        assert_eq!(raw.local_xmm_write, 1 << 0);
+
+        // Caller keeps RBX, RBP, R12, R13 live across 3 direct BL calls (like a loop body).
+        let caller_va = 0x18000_8000u64;
+        let mut caller = vec![
+            0x48, 0x01, 0xcb,             // add rbx, rcx
+            0x48, 0x01, 0xd5,             // add rbp, rdx
+            0x49, 0x01, 0xcc,             // add r12, rcx
+            0x49, 0x01, 0xd5,             // add r13, rdx
+        ];
+        for _ in 0..3 {
+            let next_ip = caller_va + caller.len() as u64 + 5;
+            let rel = (callee_va as i64 - next_ip as i64) as i32;
+            caller.push(0xE8);
+            caller.extend_from_slice(&rel.to_le_bytes());
+            caller.extend_from_slice(&[
+                0x48, 0x01, 0xd8,         // add rax, rbx
+                0x48, 0x01, 0xe8,         // add rax, rbp
+                0x4c, 0x01, 0xe0,         // add rax, r12
+                0x4c, 0x01, 0xe8,         // add rax, r13
+                0x48, 0x89, 0xc1,         // mov rcx, rax
+            ]);
+        }
+        caller.push(0xC3);
+
+        let tr = Translator::new(TargetArch::AArch64Android).unwrap();
+        let cf_all = tr
+            .compile_function_with_summary(
+                caller_va,
+                &caller,
+                |_| None,
+                |va| va == callee_va,
+                |_| CalleeRegSummary::ALL,
+                true,
+                true,
+            )
+            .unwrap();
+        let sum = CalleeRegSummary {
+            clobbers_gpr: raw.local_gpr_write,
+            clobbers_xmm: raw.local_xmm_write,
+        };
+        let cf_sum = tr
+            .compile_function_with_summary(
+                caller_va,
+                &caller,
+                |_| None,
+                |va| va == callee_va,
+                |va| if va == callee_va { sum } else { CalleeRegSummary::ALL },
+                true,
+                true,
+            )
+            .unwrap();
+        assert_eq!(cf_sum.direct_relocs.len(), 3);
+        assert!(
+            cf_sum.code.len() < cf_all.code.len(),
+            "interprocedural clobber summary must eliminate post-BL reloads: sum={} all={}",
+            cf_sum.code.len(),
+            cf_all.code.len()
         );
     }
 }
