@@ -1,0 +1,406 @@
+#version 450
+// Vulkan 1.3 Compute Shader for ARM Mali-G720 MC8 (POCO X8 Pro)
+// Full 14-mode BC6H HDR decoder (mode=0: UFLOAT, mode=1: SFLOAT) -> RGBA16F storage texture.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBlocks {
+    uint words[];
+} srcBuf;
+
+layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D dstImg;
+
+layout(push_constant) uniform PushConstants {
+    uint srcWordOffset;
+    uint dstOffsetX;
+    uint dstOffsetY;
+    uint copyWidth;
+    uint copyHeight;
+    uint rowBlocks;
+    uint scaleShift;
+    uint mode; // 0 = BC6H_UFLOAT, 1 = BC6H_SFLOAT
+    uint srcWidth;
+    uint srcHeight;
+} pc;
+
+// BC6H 32-partition table (identical to first 32 BC7 2-subset partitions)
+const uint BC6H_PART2[32] = uint[32](
+    0xCCCCu, 0x8888u, 0xEEEEu, 0xECC8u, 0xC880u, 0xFEECu, 0xFEC8u, 0xEC80u,
+    0xC800u, 0xFFECu, 0xFE80u, 0xE800u, 0xFFE8u, 0xFF00u, 0xFFF0u, 0xF000u,
+    0xF710u, 0x008Eu, 0x7100u, 0x08CEu, 0x008Cu, 0x7310u, 0x3100u, 0x8CCEu,
+    0x088Cu, 0x3110u, 0x6666u, 0x366Cu, 0x17E8u, 0x0FF0u, 0x718Eu, 0x399Cu
+);
+
+const uint BC6H_ANCHOR2[32] = uint[32](
+    15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,
+    15u, 2u, 8u, 2u, 2u, 8u, 8u,15u, 2u, 8u, 2u, 2u, 8u, 8u, 2u, 2u
+);
+
+const int BC6H_W3[8]  = int[8](0, 9, 18, 27, 37, 46, 55, 64);
+const int BC6H_W4[16] = int[16](0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64);
+
+uint getBits(uvec4 b, uint pos, uint count) {
+    if (count == 0u) return 0u;
+    uint w = pos >> 5u;
+    uint bit = pos & 31u;
+    uint mask = (count == 32u) ? 0xFFFFFFFFu : ((1u << count) - 1u);
+    uint val = b[w] >> bit;
+    if (bit + count > 32u) {
+        val |= b[w + 1u] << (32u - bit);
+    }
+    return val & mask;
+}
+
+uint revBits(uint v, uint n) {
+    uint r = 0u;
+    for (uint i = 0u; i < n; ++i) {
+        r = (r << 1u) | ((v >> i) & 1u);
+    }
+    return r;
+}
+
+int signExtend(int val, int bits) {
+    int shift = 32 - bits;
+    return (val << shift) >> shift;
+}
+
+int unquantize(int val, int bits, bool isSigned) {
+    if (!isSigned) {
+        if (bits >= 15) return val;
+        if (val == 0) return 0;
+        if (val == ((1 << bits) - 1)) return 0xFFFF;
+        return ((val << 16) + 0x8000) >> bits;
+    } else {
+        if (bits >= 16) return val;
+        bool neg = val < 0;
+        int v = neg ? -val : val;
+        int outv;
+        if (v == 0) outv = 0;
+        else if (v >= ((1 << (bits - 1)) - 1)) outv = 0x7FFF;
+        else outv = ((v << 15) + 0x4000) >> (bits - 1);
+        return neg ? -outv : outv;
+    }
+}
+
+float finishUnquantize(int comp, bool isSigned) {
+    if (!isSigned) {
+        uint h = uint((comp * 31) >> 6);
+        return unpackHalf2x16(h).x;
+    } else {
+        int c = (comp < 0) ? -((-comp * 31) >> 5) : ((comp * 31) >> 5);
+        uint s = 0u;
+        if (c < 0) {
+            s = 0x8000u;
+            c = -c;
+        }
+        uint h = s | uint(min(c, 0x7BFF));
+        return unpackHalf2x16(h).x;
+    }
+}
+
+vec4 decodeBC6H(uvec4 b, uint pixelIdx, bool isSigned) {
+    uint m2 = getBits(b, 0u, 2u);
+    uint m5 = getBits(b, 0u, 5u);
+
+    // Determine mode parameters (all 14 valid modes in Khronos BC6H spec)
+    int epBits = 0;
+    ivec3 dBits = ivec3(0);
+    bool transformed = true;
+    bool twoSubsets = true;
+    ivec3 e0 = ivec3(0), e1 = ivec3(0), e2 = ivec3(0), e3 = ivec3(0);
+    uint partId = 0u;
+
+    if (m2 == 0u) {
+        // Mode 1: 2 subsets, 10-bit base, (5,5,5) delta
+        epBits = 10; dBits = ivec3(5, 5, 5);
+        e0.r = int(getBits(b, 5u, 10u));
+        e0.g = int(getBits(b, 15u, 10u));
+        e0.b = int(getBits(b, 25u, 10u));
+        e1.r = int(getBits(b, 35u, 5u));
+        e1.g = int(getBits(b, 45u, 5u));
+        e1.b = int(getBits(b, 55u, 5u));
+        e2.r = int(getBits(b, 65u, 5u));
+        e2.g = int(getBits(b, 41u, 4u) | (getBits(b, 2u, 1u) << 4u));
+        e2.b = int(getBits(b, 61u, 4u) | (getBits(b, 3u, 1u) << 4u));
+        e3.r = int(getBits(b, 71u, 5u));
+        e3.g = int(getBits(b, 51u, 4u) | (getBits(b, 40u, 1u) << 4u));
+        e3.b = int(getBits(b, 50u, 1u) | (getBits(b, 60u, 1u) << 1u) | (getBits(b, 70u, 1u) << 2u) | (getBits(b, 76u, 1u) << 3u) | (getBits(b, 4u, 1u) << 4u));
+        partId = getBits(b, 77u, 5u);
+    } else if (m2 == 1u) {
+        // Mode 2: 2 subsets, 7-bit base, (6,6,6) delta
+        epBits = 7; dBits = ivec3(6, 6, 6);
+        e0.r = int(getBits(b, 5u, 7u));
+        e0.g = int(getBits(b, 15u, 7u));
+        e0.b = int(getBits(b, 25u, 7u));
+        e1.r = int(getBits(b, 35u, 6u));
+        e1.g = int(getBits(b, 45u, 6u));
+        e1.b = int(getBits(b, 55u, 6u));
+        e2.r = int(getBits(b, 65u, 6u));
+        e2.g = int(getBits(b, 41u, 4u) | (getBits(b, 24u, 1u) << 4u) | (getBits(b, 2u, 1u) << 5u));
+        e2.b = int(getBits(b, 61u, 4u) | (getBits(b, 14u, 1u) << 4u) | (getBits(b, 22u, 1u) << 5u));
+        e3.r = int(getBits(b, 71u, 6u));
+        e3.g = int(getBits(b, 51u, 4u) | (getBits(b, 3u, 2u) << 4u));
+        e3.b = int(getBits(b, 12u, 2u) | (getBits(b, 23u, 1u) << 2u) | (getBits(b, 32u, 1u) << 3u) | (getBits(b, 34u, 1u) << 4u) | (getBits(b, 33u, 1u) << 5u));
+        partId = getBits(b, 77u, 5u);
+    } else if (m5 == 2u) {
+        // Mode 3: 2 subsets, 11-bit base, (5,4,4)
+        epBits = 11; dBits = ivec3(5, 4, 4);
+        e0.r = int(getBits(b, 5u, 10u) | (getBits(b, 40u, 1u) << 10u));
+        e0.g = int(getBits(b, 15u, 10u) | (getBits(b, 49u, 1u) << 10u));
+        e0.b = int(getBits(b, 25u, 10u) | (getBits(b, 59u, 1u) << 10u));
+        e1.r = int(getBits(b, 35u, 5u));
+        e1.g = int(getBits(b, 45u, 4u));
+        e1.b = int(getBits(b, 55u, 4u));
+        e2.r = int(getBits(b, 65u, 5u));
+        e2.g = int(getBits(b, 41u, 4u));
+        e2.b = int(getBits(b, 61u, 4u));
+        e3.r = int(getBits(b, 71u, 5u));
+        e3.g = int(getBits(b, 51u, 4u));
+        e3.b = int(getBits(b, 50u, 1u) | (getBits(b, 60u, 1u) << 1u) | (getBits(b, 70u, 1u) << 2u) | (getBits(b, 76u, 1u) << 3u));
+        partId = getBits(b, 77u, 5u);
+    } else if (m5 == 6u) {
+        // Mode 4: 2 subsets, 11-bit base, (4,5,4)
+        epBits = 11; dBits = ivec3(4, 5, 4);
+        e0.r = int(getBits(b, 5u, 10u) | (getBits(b, 39u, 1u) << 10u));
+        e0.g = int(getBits(b, 15u, 10u) | (getBits(b, 50u, 1u) << 10u));
+        e0.b = int(getBits(b, 25u, 10u) | (getBits(b, 59u, 1u) << 10u));
+        e1.r = int(getBits(b, 35u, 4u));
+        e1.g = int(getBits(b, 45u, 5u));
+        e1.b = int(getBits(b, 55u, 4u));
+        e2.r = int(getBits(b, 65u, 4u));
+        e2.g = int(getBits(b, 41u, 4u) | (getBits(b, 75u, 1u) << 4u));
+        e2.b = int(getBits(b, 61u, 4u));
+        e3.r = int(getBits(b, 71u, 4u));
+        e3.g = int(getBits(b, 51u, 4u) | (getBits(b, 40u, 1u) << 4u));
+        e3.b = int(getBits(b, 69u, 1u) | (getBits(b, 60u, 1u) << 1u) | (getBits(b, 70u, 1u) << 2u) | (getBits(b, 76u, 1u) << 3u));
+        partId = getBits(b, 77u, 5u);
+    } else if (m5 == 10u) {
+        // Mode 5: 2 subsets, 11-bit base, (4,4,5)
+        epBits = 11; dBits = ivec3(4, 4, 5);
+        e0.r = int(getBits(b, 5u, 10u) | (getBits(b, 39u, 1u) << 10u));
+        e0.g = int(getBits(b, 15u, 10u) | (getBits(b, 49u, 1u) << 10u));
+        e0.b = int(getBits(b, 25u, 10u) | (getBits(b, 60u, 1u) << 10u));
+        e1.r = int(getBits(b, 35u, 4u));
+        e1.g = int(getBits(b, 45u, 4u));
+        e1.b = int(getBits(b, 55u, 5u));
+        e2.r = int(getBits(b, 65u, 4u));
+        e2.g = int(getBits(b, 41u, 4u));
+        e2.b = int(getBits(b, 61u, 4u) | (getBits(b, 40u, 1u) << 4u));
+        e3.r = int(getBits(b, 71u, 4u));
+        e3.g = int(getBits(b, 51u, 4u));
+        e3.b = int(getBits(b, 50u, 1u) | (getBits(b, 69u, 2u) << 1u) | (getBits(b, 76u, 1u) << 3u) | (getBits(b, 75u, 1u) << 4u));
+        partId = getBits(b, 77u, 5u);
+    } else if (m5 == 14u) {
+        // Mode 6: 2 subsets, 9-bit base, (5,5,5)
+        epBits = 9; dBits = ivec3(5, 5, 5);
+        e0.r = int(getBits(b, 5u, 9u));
+        e0.g = int(getBits(b, 15u, 9u));
+        e0.b = int(getBits(b, 25u, 9u));
+        e1.r = int(getBits(b, 35u, 5u));
+        e1.g = int(getBits(b, 45u, 5u));
+        e1.b = int(getBits(b, 55u, 5u));
+        e2.r = int(getBits(b, 65u, 5u));
+        e2.g = int(getBits(b, 41u, 4u) | (getBits(b, 24u, 1u) << 4u));
+        e2.b = int(getBits(b, 61u, 4u) | (getBits(b, 14u, 1u) << 4u));
+        e3.r = int(getBits(b, 71u, 5u));
+        e3.g = int(getBits(b, 51u, 4u) | (getBits(b, 40u, 1u) << 4u));
+        e3.b = int(getBits(b, 50u, 1u) | (getBits(b, 60u, 1u) << 1u) | (getBits(b, 70u, 1u) << 2u) | (getBits(b, 76u, 1u) << 3u) | (getBits(b, 34u, 1u) << 4u));
+        partId = getBits(b, 77u, 5u);
+    } else if (m5 == 18u) {
+        // Mode 7: 2 subsets, 8-bit base, (6,5,5)
+        epBits = 8; dBits = ivec3(6, 5, 5);
+        e0.r = int(getBits(b, 5u, 8u));
+        e0.g = int(getBits(b, 15u, 8u));
+        e0.b = int(getBits(b, 25u, 8u));
+        e1.r = int(getBits(b, 35u, 6u));
+        e1.g = int(getBits(b, 45u, 5u));
+        e1.b = int(getBits(b, 55u, 5u));
+        e2.r = int(getBits(b, 65u, 6u));
+        e2.g = int(getBits(b, 41u, 4u) | (getBits(b, 24u, 1u) << 4u));
+        e2.b = int(getBits(b, 61u, 4u) | (getBits(b, 14u, 1u) << 4u));
+        e3.r = int(getBits(b, 71u, 6u));
+        e3.g = int(getBits(b, 51u, 4u) | (getBits(b, 13u, 1u) << 4u));
+        e3.b = int(getBits(b, 50u, 1u) | (getBits(b, 60u, 1u) << 1u) | (getBits(b, 23u, 1u) << 2u) | (getBits(b, 33u, 1u) << 3u) | (getBits(b, 34u, 1u) << 4u));
+        partId = getBits(b, 77u, 5u);
+    } else if (m5 == 22u) {
+        // Mode 8: 2 subsets, 8-bit base, (5,6,5)
+        epBits = 8; dBits = ivec3(5, 6, 5);
+        e0.r = int(getBits(b, 5u, 8u));
+        e0.g = int(getBits(b, 15u, 8u));
+        e0.b = int(getBits(b, 25u, 8u));
+        e1.r = int(getBits(b, 35u, 5u));
+        e1.g = int(getBits(b, 45u, 6u));
+        e1.b = int(getBits(b, 55u, 5u));
+        e2.r = int(getBits(b, 65u, 5u));
+        e2.g = int(getBits(b, 41u, 4u) | (getBits(b, 24u, 1u) << 4u) | (getBits(b, 23u, 1u) << 5u));
+        e2.b = int(getBits(b, 61u, 4u) | (getBits(b, 14u, 1u) << 4u));
+        e3.r = int(getBits(b, 71u, 5u));
+        e3.g = int(getBits(b, 51u, 4u) | (getBits(b, 40u, 1u) << 4u) | (getBits(b, 33u, 1u) << 5u));
+        e3.b = int(getBits(b, 13u, 1u) | (getBits(b, 60u, 1u) << 1u) | (getBits(b, 70u, 1u) << 2u) | (getBits(b, 76u, 1u) << 3u) | (getBits(b, 34u, 1u) << 4u));
+        partId = getBits(b, 77u, 5u);
+    } else if (m5 == 26u) {
+        // Mode 9: 2 subsets, 8-bit base, (5,5,6)
+        epBits = 8; dBits = ivec3(5, 5, 6);
+        e0.r = int(getBits(b, 5u, 8u));
+        e0.g = int(getBits(b, 15u, 8u));
+        e0.b = int(getBits(b, 25u, 8u));
+        e1.r = int(getBits(b, 35u, 5u));
+        e1.g = int(getBits(b, 45u, 5u));
+        e1.b = int(getBits(b, 55u, 6u));
+        e2.r = int(getBits(b, 65u, 5u));
+        e2.g = int(getBits(b, 41u, 4u) | (getBits(b, 24u, 1u) << 4u));
+        e2.b = int(getBits(b, 61u, 4u) | (getBits(b, 14u, 1u) << 4u) | (getBits(b, 23u, 1u) << 5u));
+        e3.r = int(getBits(b, 71u, 5u));
+        e3.g = int(getBits(b, 51u, 4u) | (getBits(b, 40u, 1u) << 4u));
+        e3.b = int(getBits(b, 50u, 1u) | (getBits(b, 13u, 1u) << 1u) | (getBits(b, 70u, 1u) << 2u) | (getBits(b, 76u, 1u) << 3u) | (getBits(b, 34u, 1u) << 4u) | (getBits(b, 33u, 1u) << 5u));
+        partId = getBits(b, 77u, 5u);
+    } else if (m5 == 30u) {
+        // Mode 10: 2 subsets, 6-bit direct (untransformed)
+        epBits = 6; transformed = false;
+        e0.r = int(getBits(b, 5u, 6u));
+        e0.g = int(getBits(b, 15u, 6u));
+        e0.b = int(getBits(b, 25u, 6u));
+        e1.r = int(getBits(b, 35u, 6u));
+        e1.g = int(getBits(b, 45u, 6u));
+        e1.b = int(getBits(b, 55u, 6u));
+        e2.r = int(getBits(b, 65u, 6u));
+        e2.g = int(getBits(b, 41u, 4u) | (getBits(b, 24u, 1u) << 4u) | (getBits(b, 21u, 1u) << 5u));
+        e2.b = int(getBits(b, 61u, 4u) | (getBits(b, 14u, 1u) << 4u) | (getBits(b, 22u, 1u) << 5u));
+        e3.r = int(getBits(b, 71u, 6u));
+        e3.g = int(getBits(b, 51u, 4u) | (getBits(b, 11u, 1u) << 4u) | (getBits(b, 31u, 1u) << 5u));
+        e3.b = int(getBits(b, 12u, 2u) | (getBits(b, 23u, 1u) << 2u) | (getBits(b, 32u, 1u) << 3u) | (getBits(b, 34u, 1u) << 4u) | (getBits(b, 33u, 1u) << 5u));
+        partId = getBits(b, 77u, 5u);
+    } else if (m5 == 3u) {
+        // Mode 11: 1 subset, 10-bit direct (untransformed)
+        epBits = 10; transformed = false; twoSubsets = false;
+        e0.r = int(getBits(b, 5u, 10u));
+        e0.g = int(getBits(b, 15u, 10u));
+        e0.b = int(getBits(b, 25u, 10u));
+        e1.r = int(getBits(b, 35u, 10u));
+        e1.g = int(getBits(b, 45u, 10u));
+        e1.b = int(getBits(b, 55u, 10u));
+    } else if (m5 == 7u) {
+        // Mode 12: 1 subset, 11-bit base, (9,9,9) delta
+        epBits = 11; dBits = ivec3(9, 9, 9); twoSubsets = false;
+        e0.r = int(getBits(b, 5u, 10u) | (getBits(b, 44u, 1u) << 10u));
+        e0.g = int(getBits(b, 15u, 10u) | (getBits(b, 54u, 1u) << 10u));
+        e0.b = int(getBits(b, 25u, 10u) | (getBits(b, 64u, 1u) << 10u));
+        e1.r = int(getBits(b, 35u, 9u));
+        e1.g = int(getBits(b, 45u, 9u));
+        e1.b = int(getBits(b, 55u, 9u));
+    } else if (m5 == 11u) {
+        // Mode 13: 1 subset, 12-bit base, (8,8,8) delta
+        epBits = 12; dBits = ivec3(8, 8, 8); twoSubsets = false;
+        e0.r = int(getBits(b, 5u, 10u) | (revBits(getBits(b, 43u, 2u), 2u) << 10u));
+        e0.g = int(getBits(b, 15u, 10u) | (revBits(getBits(b, 53u, 2u), 2u) << 10u));
+        e0.b = int(getBits(b, 25u, 10u) | (revBits(getBits(b, 63u, 2u), 2u) << 10u));
+        e1.r = int(getBits(b, 35u, 8u));
+        e1.g = int(getBits(b, 45u, 8u));
+        e1.b = int(getBits(b, 55u, 8u));
+    } else if (m5 == 15u) {
+        // Mode 14: 1 subset, 16-bit base, (4,4,4) delta
+        epBits = 16; dBits = ivec3(4, 4, 4); twoSubsets = false;
+        e0.r = int(getBits(b, 5u, 10u) | (revBits(getBits(b, 39u, 6u), 6u) << 10u));
+        e0.g = int(getBits(b, 15u, 10u) | (revBits(getBits(b, 49u, 6u), 6u) << 10u));
+        e0.b = int(getBits(b, 25u, 10u) | (revBits(getBits(b, 59u, 6u), 6u) << 10u));
+        e1.r = int(getBits(b, 35u, 4u));
+        e1.g = int(getBits(b, 45u, 4u));
+        e1.b = int(getBits(b, 55u, 4u));
+    } else {
+        // Reserved mode -> spec requires (0, 0, 0, 1)
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    }
+
+    int mask = (1 << epBits) - 1;
+    if (isSigned) {
+        e0 = ivec3(signExtend(e0.r, epBits), signExtend(e0.g, epBits), signExtend(e0.b, epBits));
+    }
+    if (transformed) {
+        e1 = ivec3(signExtend(e1.r, dBits.r), signExtend(e1.g, dBits.g), signExtend(e1.b, dBits.b));
+        e1 = (e0 + e1) & mask;
+        if (isSigned) {
+            e1 = ivec3(signExtend(e1.r, epBits), signExtend(e1.g, epBits), signExtend(e1.b, epBits));
+        }
+        if (twoSubsets) {
+            e2 = ivec3(signExtend(e2.r, dBits.r), signExtend(e2.g, dBits.g), signExtend(e2.b, dBits.b));
+            e3 = ivec3(signExtend(e3.r, dBits.r), signExtend(e3.g, dBits.g), signExtend(e3.b, dBits.b));
+            e2 = (e0 + e2) & mask;
+            e3 = (e0 + e3) & mask;
+            if (isSigned) {
+                e2 = ivec3(signExtend(e2.r, epBits), signExtend(e2.g, epBits), signExtend(e2.b, epBits));
+                e3 = ivec3(signExtend(e3.r, epBits), signExtend(e3.g, epBits), signExtend(e3.b, epBits));
+            }
+        }
+    } else if (isSigned) {
+        e1 = ivec3(signExtend(e1.r, epBits), signExtend(e1.g, epBits), signExtend(e1.b, epBits));
+        if (twoSubsets) {
+            e2 = ivec3(signExtend(e2.r, epBits), signExtend(e2.g, epBits), signExtend(e2.b, epBits));
+            e3 = ivec3(signExtend(e3.r, epBits), signExtend(e3.g, epBits), signExtend(e3.b, epBits));
+        }
+    }
+
+    uint subset = twoSubsets ? ((BC6H_PART2[partId] >> pixelIdx) & 1u) : 0u;
+    ivec3 a = (subset == 0u) ? e0 : e2;
+    ivec3 c = (subset == 0u) ? e1 : e3;
+
+    // Decode index (3-bit for 2-subset starting at bit 82; 4-bit for 1-subset starting at bit 65)
+    int w;
+    if (twoSubsets) {
+        uint anchor = BC6H_ANCHOR2[partId];
+        uint bitOff = 82u;
+        for (uint i = 0u; i < pixelIdx; ++i) {
+            bitOff += ((i == 0u) || (i == anchor)) ? 2u : 3u;
+        }
+        uint cnt = ((pixelIdx == 0u) || (pixelIdx == anchor)) ? 2u : 3u;
+        uint idx = getBits(b, bitOff, cnt);
+        w = BC6H_W3[idx];
+    } else {
+        uint bitOff = (pixelIdx == 0u) ? 65u : (65u + pixelIdx * 4u - 1u);
+        uint cnt = (pixelIdx == 0u) ? 3u : 4u;
+        uint idx = getBits(b, bitOff, cnt);
+        w = BC6H_W4[idx];
+    }
+
+    ivec3 qa = ivec3(unquantize(a.r, epBits, isSigned), unquantize(a.g, epBits, isSigned), unquantize(a.b, epBits, isSigned));
+    ivec3 qc = ivec3(unquantize(c.r, epBits, isSigned), unquantize(c.g, epBits, isSigned), unquantize(c.b, epBits, isSigned));
+    ivec3 interp = ((64 - w) * qa + w * qc + 32) >> 6;
+
+    return vec4(
+        finishUnquantize(interp.r, isSigned),
+        finishUnquantize(interp.g, isSigned),
+        finishUnquantize(interp.b, isSigned),
+        1.0
+    );
+}
+
+vec4 sampleBC6H(uvec2 srcCoord) {
+    uint bx = srcCoord.x >> 2u;
+    uint by = srcCoord.y >> 2u;
+    uint blockIdx = by * pc.rowBlocks + bx;
+    uint pixelIdx = ((srcCoord.y & 3u) << 2u) | (srcCoord.x & 3u);
+    uint base = pc.srcWordOffset + blockIdx * 4u;
+    uvec4 blk = uvec4(srcBuf.words[base], srcBuf.words[base + 1u], srcBuf.words[base + 2u], srcBuf.words[base + 3u]);
+    return decodeBC6H(blk, pixelIdx, pc.mode != 0u);
+}
+
+void main() {
+    uvec2 local = gl_GlobalInvocationID.xy;
+    if (local.x >= pc.copyWidth || local.y >= pc.copyHeight) {
+        return;
+    }
+    uvec2 maxCoord = uvec2(max(pc.srcWidth, 1u) - 1u, max(pc.srcHeight, 1u) - 1u);
+    uvec2 baseCoord = min(local << pc.scaleShift, maxCoord);
+    vec4 hdr;
+    if (pc.scaleShift == 0u) {
+        hdr = sampleBC6H(baseCoord);
+    } else {
+        uint step = 1u << (pc.scaleShift - 1u);
+        hdr = 0.25 * (
+            sampleBC6H(baseCoord)
+            + sampleBC6H(min(baseCoord + uvec2(step, 0u), maxCoord))
+            + sampleBC6H(min(baseCoord + uvec2(0u, step), maxCoord))
+            + sampleBC6H(min(baseCoord + uvec2(step, step), maxCoord))
+        );
+    }
+    imageStore(dstImg, ivec2(pc.dstOffsetX + local.x, pc.dstOffsetY + local.y), hdr);
+}

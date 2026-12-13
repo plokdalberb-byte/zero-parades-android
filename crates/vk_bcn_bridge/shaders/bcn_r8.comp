@@ -1,0 +1,82 @@
+#version 450
+// Vulkan 1.3 Compute Shader for ARM Mali-G720 MC8 (POCO X8 Pro)
+// Decompresses BC4_UNORM (mode=0) into native 1-byte/px R8_UNORM storage textures (4x VRAM savings!).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBlocks {
+    uint words[];
+} srcBuf;
+
+layout(set = 0, binding = 1, r8) writeonly uniform image2D dstImg;
+
+layout(push_constant) uniform PushConstants {
+    uint srcWordOffset;
+    uint dstOffsetX;
+    uint dstOffsetY;
+    uint copyWidth;
+    uint copyHeight;
+    uint rowBlocks;
+    uint scaleShift;
+    uint mode; // 0 = BC4_UNORM
+    uint srcWidth;
+    uint srcHeight;
+} pc;
+
+float decodeBc4Unorm(uint w0, uint w1, uint pixelIdx) {
+    float a0 = float(w0 & 0xFFu) / 255.0;
+    float a1 = float((w0 >> 8u) & 0xFFu) / 255.0;
+
+    uint bitOff = 16u + pixelIdx * 3u;
+    uint code;
+    if (bitOff < 32u) {
+        code = (w0 >> bitOff) & 7u;
+        if (bitOff + 3u > 32u) {
+            uint rem = 32u - bitOff;
+            code |= (w1 << rem) & 7u;
+        }
+    } else {
+        code = (w1 >> (bitOff - 32u)) & 7u;
+    }
+
+    if (code == 0u) return a0;
+    if (code == 1u) return a1;
+    if (a0 > a1) {
+        return mix(a0, a1, float(code - 1u) / 7.0);
+    } else {
+        if (code == 6u) return 0.0;
+        if (code == 7u) return 1.0;
+        return mix(a0, a1, float(code - 1u) / 5.0);
+    }
+}
+
+float sampleR8(uvec2 srcCoord) {
+    uint bx = srcCoord.x >> 2u;
+    uint by = srcCoord.y >> 2u;
+    uint blockIdx = by * pc.rowBlocks + bx;
+    uint pixelIdx = ((srcCoord.y & 3u) << 2u) | (srcCoord.x & 3u);
+    uint base = pc.srcWordOffset + blockIdx * 2u;
+    return decodeBc4Unorm(srcBuf.words[base], srcBuf.words[base + 1u], pixelIdx);
+}
+
+void main() {
+    uvec2 local = gl_GlobalInvocationID.xy;
+    if (local.x >= pc.copyWidth || local.y >= pc.copyHeight) {
+        return;
+    }
+    uvec2 maxCoord = uvec2(max(pc.srcWidth, 1u) - 1u, max(pc.srcHeight, 1u) - 1u);
+    uvec2 baseCoord = min(local << pc.scaleShift, maxCoord);
+    float r;
+    if (pc.scaleShift == 0u) {
+        r = sampleR8(baseCoord);
+    } else {
+        uint step = 1u << (pc.scaleShift - 1u);
+        r = 0.25 * (
+            sampleR8(baseCoord)
+            + sampleR8(min(baseCoord + uvec2(step, 0u), maxCoord))
+            + sampleR8(min(baseCoord + uvec2(0u, step), maxCoord))
+            + sampleR8(min(baseCoord + uvec2(step, step), maxCoord))
+        );
+    }
+    imageStore(dstImg, ivec2(pc.dstOffsetX + local.x, pc.dstOffsetY + local.y), vec4(r, 0.0, 0.0, 1.0));
+}

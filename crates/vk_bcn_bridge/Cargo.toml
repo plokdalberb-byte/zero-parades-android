@@ -1,0 +1,9 @@
+[package]
+name = "vk_bcn_bridge"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+libc = { workspace = true }
+parking_lot = { workspace = true }
+log = { workspace = true }

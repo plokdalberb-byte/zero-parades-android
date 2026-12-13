@@ -1,0 +1,295 @@
+use std::collections::HashMap;
+use std::env;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Instant;
+
+use iced_x86::Mnemonic;
+use pe_loader::ParsedPe64;
+use rayon::prelude::*;
+use rejit_x64::{AotBundle, AotFuncRecord, AotModuleBundle, TargetArch, Translator};
+
+const ZERO_PARADES_MODULES: &[&str] = &[
+    "ZeroParades.exe",
+    "baselib.dll",
+    "UnityPlayer.dll",
+    "GameAssembly.dll",
+    r"ZeroParades_Data\Plugins\x86_64\AmplifyTextureNative.dll",
+    r"ZeroParades_Data\Plugins\x86_64\fmodstudio.dll",
+    r"ZeroParades_Data\Plugins\x86_64\fmod_haptics.dll",
+    r"ZeroParades_Data\Plugins\x86_64\InControlNative.dll",
+    r"ZeroParades_Data\Plugins\x86_64\libonigwrap.dll",
+    r"ZeroParades_Data\Plugins\x86_64\lib_burst_generated.dll",
+    r"ZeroParades_Data\Plugins\x86_64\resonanceaudio.dll",
+    r"ZeroParades_Data\Plugins\x86_64\XInputInterface64.dll",
+];
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 3 {
+        eprintln!("Usage:");
+        eprintln!("  aot_cli <game_dir> <out.bin> [--limit-per-module N] [--modules mod1,mod2] [--profile module-rvas.txt]");
+        std::process::exit(1);
+    }
+
+    let game_dir = PathBuf::from(&args[1]);
+    let out_path = PathBuf::from(&args[2]);
+    let mut limit_per_mod: Option<usize> = None;
+    let mut filter_mods: Option<Vec<String>> = None;
+
+    let mut profiles = std::collections::HashSet::new();
+    let mut i = 3;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--limit-per-module" if i + 1 < args.len() => {
+                limit_per_mod = args[i + 1].parse().ok();
+                i += 2;
+            }
+            "--modules" if i + 1 < args.len() => {
+                filter_mods = Some(
+                    args[i + 1]
+                        .split(',')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .collect(),
+                );
+                i += 2;
+            }
+            "--profile" if i + 1 < args.len() => {
+                for line in std::fs::read_to_string(&args[i + 1])
+                    .expect("read profile")
+                    .lines()
+                {
+                    let mut row = line.split_whitespace();
+                    if let (Some(name), Some(rva)) = (row.next(), row.next()) {
+                        profiles.insert((
+                            name.to_ascii_lowercase(),
+                            u32::from_str_radix(rva, 16).expect("profile RVA"),
+                        ));
+                    }
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let translator = Translator::new(TargetArch::AArch64Android)
+        .expect("Failed to initialize Cranelift AArch64 translator");
+    println!(
+        "=== ZERO PARADES AOT Compiler (target: {}) ===",
+        translator.arch_name()
+    );
+
+    let t0 = Instant::now();
+    let mut module_bundles = Vec::new();
+    let global_unsupported: Mutex<HashMap<Mnemonic, usize>> = Mutex::new(HashMap::new());
+    let mut grand_total_funcs = 0usize;
+    let mut grand_compiled = 0usize;
+    let mut grand_clean = 0usize;
+    let mut grand_total_insns = 0usize;
+    let mut grand_unsup_insns = 0usize;
+
+    for rel in ZERO_PARADES_MODULES {
+        let mod_path = game_dir.join(rel);
+        let mod_file = Path::new(rel)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(rel);
+        if let Some(ref f) = filter_mods {
+            if !f.contains(&mod_file.to_ascii_lowercase()) {
+                continue;
+            }
+        }
+        if !mod_path.is_file() {
+            eprintln!("WARN: Missing module {}", mod_path.display());
+            continue;
+        }
+
+        let mt0 = Instant::now();
+        let pe = ParsedPe64::from_file(&mod_path).expect("Failed to parse PE64");
+        let expected_base = pe_loader::deterministic_base_for_module(mod_file);
+        let relocated_img = pe_loader::build_relocated_image_for_base(&pe, expected_base);
+        let total_raw_pdata = pe.runtime_functions.len();
+        let merged_ranges = pe.merged_runtime_function_ranges();
+        let hot: std::collections::HashSet<u32> = profiles
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(mod_file))
+            .map(|(_, rva)| *rva)
+            .collect();
+        let limit = limit_per_mod.unwrap_or(usize::MAX);
+        let mut seen_rvas = std::collections::HashSet::new();
+        let mut funcs_slice: Vec<_> = merged_ranges
+            .iter()
+            .copied()
+            .enumerate()
+            .filter_map(|(i, f)| {
+                if i < limit || hot.contains(&f.0) {
+                    seen_rvas.insert(f.0);
+                    Some(f)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        // Also compile profiled non-.pdata leaf/helper RVAs using the runtime's leaf_extent splitter.
+        let mut extra_leaf = 0usize;
+        for &rva in &hot {
+            if seen_rvas.contains(&rva) {
+                continue;
+            }
+            let in_exec = pe.sections.iter().any(|s| {
+                let sz = s.virtual_size.max(s.raw_size);
+                (s.characteristics & 0x2000_0000) != 0
+                    && rva >= s.virtual_address
+                    && rva < s.virtual_address.saturating_add(sz)
+            });
+            let start = rva as usize;
+            if in_exec && start < relocated_img.len() {
+                let raw_end = if let Some(merged_end) = pe.merged_function_end_rva(rva) {
+                    let rf_len = merged_end.saturating_sub(rva);
+                    if rf_len > 0 && rf_len <= 0x40000 && (merged_end as usize) <= relocated_img.len() {
+                        merged_end as usize
+                    } else {
+                        (start + 1024).min(relocated_img.len())
+                    }
+                } else {
+                    (start + 1024).min(relocated_img.len())
+                };
+                let extent = rejit_x64::lower::leaf_extent(&relocated_img[start..raw_end]);
+                if !extent.is_empty() {
+                    funcs_slice.push((rva, rva.saturating_add(extent.len() as u32)));
+                    seen_rvas.insert(rva);
+                    extra_leaf += 1;
+                }
+            }
+        }
+        if extra_leaf > 0 {
+            println!("  +{} non-.pdata profiled leaf functions in {}", extra_leaf, mod_file);
+        }
+
+        let results: Vec<_> = funcs_slice
+            .par_iter()
+            .filter_map(|&(begin_rva, end_rva)| {
+                let start = begin_rva as usize;
+                let end = end_rva as usize;
+                if end <= start || end > relocated_img.len() {
+                    return None;
+                }
+                let bytes = &relocated_img[start..end];
+                let guest_va = expected_base.wrapping_add(begin_rva as u64);
+                match translator.compile_function(guest_va, bytes) {
+                    Ok(cf) => Some((begin_rva, cf)),
+                    Err(_) => None,
+                }
+            })
+            .collect();
+
+        let mut mod_clean = 0usize;
+        let mut mod_insns = 0usize;
+        let mut mod_unsup = 0usize;
+        let mut aot_recs = Vec::with_capacity(results.len());
+        {
+            let mut umap = global_unsupported.lock().unwrap();
+            for (rva, cf) in results {
+                mod_insns += cf.instruction_count;
+                if cf.unsupported_opcodes.is_empty() {
+                    mod_clean += 1;
+                } else {
+                    mod_unsup += cf.unsupported_opcodes.len();
+                    for op in cf.unsupported_opcodes {
+                        *umap.entry(op).or_insert(0) += 1;
+                    }
+                }
+                aot_recs.push(AotFuncRecord {
+                    guest_rva: rva,
+                    guest_size: cf.guest_size,
+                    code: cf.code,
+                });
+            }
+        }
+
+        aot_recs.sort_by_key(|r| (!hot.contains(&r.guest_rva), r.guest_rva));
+        if !hot.is_empty() {
+            println!(
+                "{} priority functions in {}",
+                aot_recs
+                    .iter()
+                    .filter(|r| hot.contains(&r.guest_rva))
+                    .count(),
+                mod_file
+            );
+        }
+        let code_bytes: usize = aot_recs.iter().map(|r| r.code.len()).sum();
+        let insn_cov = if mod_insns > 0 {
+            100.0 * (mod_insns - mod_unsup) as f64 / mod_insns as f64
+        } else {
+            100.0
+        };
+
+        println!(
+            "  {:<26} funcs={:>6}/{:<6} (merged {}<-{} pdata) clean={:>6} insn_cov={:>6.2}% arm64={:>7.2} MiB ({:.2}s)",
+            mod_file,
+            aot_recs.len(),
+            funcs_slice.len(),
+            merged_ranges.len(),
+            total_raw_pdata,
+            mod_clean,
+            insn_cov,
+            code_bytes as f64 / 1048576.0,
+            mt0.elapsed().as_secs_f64()
+        );
+
+        grand_total_funcs += funcs_slice.len();
+        grand_compiled += aot_recs.len();
+        grand_clean += mod_clean;
+        grand_total_insns += mod_insns;
+        grand_unsup_insns += mod_unsup;
+
+        module_bundles.push(AotModuleBundle {
+            module_name: mod_file.to_string(),
+            content_hash: pe.content_hash,
+            expected_base,
+            image_size: pe.size_of_image,
+            functions: aot_recs,
+        });
+    }
+
+    let bundle = AotBundle {
+        arch: translator.arch_name(),
+        modules: module_bundles,
+    };
+    if let Some(parent) = out_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    bundle
+        .write_to_file(&out_path)
+        .expect("Failed to write AOT bundle");
+
+    let overall_cov = if grand_total_insns > 0 {
+        100.0 * (grand_total_insns - grand_unsup_insns) as f64 / grand_total_insns as f64
+    } else {
+        100.0
+    };
+    println!(
+        "\nTOTAL: compiled {}/{} functions ({} 100%-clean), instruction coverage {:.2}% ({} insns, {} fallback), bundle {:.2} MiB -> {} in {:.2}s",
+        grand_compiled,
+        grand_total_funcs,
+        grand_clean,
+        overall_cov,
+        grand_total_insns,
+        grand_unsup_insns,
+        bundle.total_code_bytes() as f64 / 1048576.0,
+        out_path.display(),
+        t0.elapsed().as_secs_f64()
+    );
+
+    let umap = global_unsupported.lock().unwrap();
+    if !umap.is_empty() {
+        let mut top: Vec<_> = umap.iter().collect();
+        top.sort_by(|a, b| b.1.cmp(a.1));
+        println!("Top unsupported x86-64 mnemonics:");
+        for (op, cnt) in top.into_iter().take(20) {
+            println!("  {:?}: {}", op, cnt);
+        }
+    }
+}

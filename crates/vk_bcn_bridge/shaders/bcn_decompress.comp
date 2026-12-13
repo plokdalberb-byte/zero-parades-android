@@ -1,0 +1,341 @@
+#version 450
+// Vulkan 1.3 Compute Shader for ARM Mali-G720 MC8 (POCO X8 Pro)
+// Decompresses desktop BC1 (mode=0), BC3 (mode=1), BC4 (mode=2), BC5 (mode=3),
+// BC7 (mode=4), and BC2 (mode=5) into native hardware RGBA8 storage textures
+// on-GPU during vkCmdCopyBufferToImage, with sub-rect & VRAM downscale support.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBlocks {
+    uint words[];
+} srcBuf;
+
+layout(set = 0, binding = 1, rgba8) writeonly uniform image2D dstImg;
+
+layout(push_constant) uniform PushConstants {
+    uint srcWordOffset;
+    uint dstOffsetX;
+    uint dstOffsetY;
+    uint copyWidth;
+    uint copyHeight;
+    uint rowBlocks;
+    uint scaleShift;
+    uint mode; // 0=BC1, 1=BC3, 2=BC4, 3=BC5, 4=BC7, 5=BC2
+    uint srcWidth;
+    uint srcHeight;
+} pc;
+
+vec3 unpack565(uint c) {
+    float r = float((c >> 11u) & 31u) / 31.0;
+    float g = float((c >> 5u) & 63u) / 63.0;
+    float b = float(c & 31u) / 31.0;
+    return vec3(r, g, b);
+}
+
+float decodeAlphaEndpoint(uint w0, uint w1, uint pixelIdx) {
+    float a0 = float(w0 & 0xFFu) / 255.0;
+    float a1 = float((w0 >> 8u) & 0xFFu) / 255.0;
+
+    uint bitOff = 16u + pixelIdx * 3u;
+    uint code;
+    if (bitOff < 32u) {
+        code = (w0 >> bitOff) & 7u;
+        if (bitOff + 3u > 32u) {
+            uint rem = 32u - bitOff;
+            code |= (w1 << rem) & 7u;
+        }
+    } else {
+        code = (w1 >> (bitOff - 32u)) & 7u;
+    }
+
+    if (code == 0u) return a0;
+    if (code == 1u) return a1;
+    if (a0 > a1) {
+        return mix(a0, a1, float(code - 1u) / 7.0);
+    } else {
+        if (code == 6u) return 0.0;
+        if (code == 7u) return 1.0;
+        return mix(a0, a1, float(code - 1u) / 5.0);
+    }
+}
+
+vec4 decodeColorBlock(uint w0, uint w1, uint pixelIdx, bool allowPunchthrough) {
+    uint c0 = w0 & 0xFFFFu;
+    uint c1 = (w0 >> 16u) & 0xFFFFu;
+    vec3 p0 = unpack565(c0);
+    vec3 p1 = unpack565(c1);
+    uint idx = (w1 >> (pixelIdx * 2u)) & 3u;
+
+    if (idx == 0u) return vec4(p0, 1.0);
+    if (idx == 1u) return vec4(p1, 1.0);
+    if (c0 > c1 || !allowPunchthrough) {
+        if (idx == 2u) return vec4((2.0 * p0 + p1) / 3.0, 1.0);
+        return vec4((p0 + 2.0 * p1) / 3.0, 1.0);
+    } else {
+        if (idx == 2u) return vec4(0.5 * (p0 + p1), 1.0);
+        return vec4(0.0, 0.0, 0.0, 0.0);
+    }
+}
+
+// ---- BC7 Full 8-Mode Spec Decoder ----
+
+const uint BC7_PART2[64] = uint[64](
+    0xCCCCu, 0x8888u, 0xEEEEu, 0xECC8u, 0xC880u, 0xFEECu, 0xFEC8u, 0xEC80u,
+    0xC800u, 0xFFECu, 0xFE80u, 0xE800u, 0xFFE8u, 0xFF00u, 0xFFF0u, 0xF000u,
+    0xF710u, 0x008Eu, 0x7100u, 0x08CEu, 0x008Cu, 0x7310u, 0x3100u, 0x8CCEu,
+    0x088Cu, 0x3110u, 0x6666u, 0x366Cu, 0x17E8u, 0x0FF0u, 0x718Eu, 0x399Cu,
+    0xAAAAu, 0xF0F0u, 0x5A5Au, 0x33CCu, 0x3C3Cu, 0x55AAu, 0x9696u, 0xA55Au,
+    0x73CEu, 0x13C8u, 0x324Cu, 0x3BDCu, 0x6996u, 0xC33Cu, 0x9966u, 0x0660u,
+    0x0272u, 0x04E4u, 0x4E40u, 0x2720u, 0xC936u, 0x936Cu, 0x39C6u, 0x639Cu,
+    0x9336u, 0x9CC6u, 0x817Eu, 0xE718u, 0xCCF0u, 0x0FCCu, 0x7744u, 0xEE22u
+);
+
+const uint BC7_PART3[64] = uint[64](
+    0xAA685050u, 0x6A5A5040u, 0x5A5A4200u, 0x5450A0A8u, 0xA5A50000u, 0xA0A05050u, 0x5555A0A0u, 0x5A5A5050u,
+    0xAA550000u, 0xAA555500u, 0xAAAA5500u, 0x90909090u, 0x94949494u, 0xA4A4A4A4u, 0xA9A59450u, 0x2A0A4250u,
+    0xA5945040u, 0x0A425054u, 0xA5A5A500u, 0x55A0A0A0u, 0xA8A85454u, 0x6A6A4040u, 0xA4A45000u, 0x1A1A0500u,
+    0x0050A4A4u, 0xAAA59090u, 0x14696914u, 0x69691400u, 0xA08585A0u, 0xAA821414u, 0x50A4A450u, 0x6A5A0200u,
+    0xA9A58000u, 0x5090A0A8u, 0xA8A09050u, 0x24242424u, 0x00AA5500u, 0x24924924u, 0x24499224u, 0x50A50A50u,
+    0x500AA550u, 0xAAAA4444u, 0x66660000u, 0xA5A0A5A0u, 0x50A050A0u, 0x69286928u, 0x44AAAA44u, 0x66666600u,
+    0xAA444444u, 0x54A854A8u, 0x95809580u, 0x96969600u, 0xA85454A8u, 0x80959580u, 0xAA141414u, 0x96960000u,
+    0xAAAA1414u, 0xA05050A0u, 0xA0A5A5A0u, 0x96000000u, 0x40804080u, 0xA9A8A9A8u, 0xAAAAAA44u, 0x2A4A5254u
+);
+
+const uint BC7_ANCHOR2[64] = uint[64](
+    15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,
+    15u, 2u, 8u, 2u, 2u, 8u, 8u,15u, 2u, 8u, 2u, 2u, 8u, 8u, 2u, 2u,
+    15u,15u, 6u, 8u, 2u, 8u,15u,15u, 2u, 8u, 2u, 2u, 2u,15u,15u, 6u,
+     6u, 2u, 6u, 8u,15u,15u, 2u, 2u,15u,15u,15u,15u,15u, 2u, 2u,15u
+);
+
+const uint BC7_ANCHOR3_1[64] = uint[64](
+     3u, 3u,15u,15u, 8u, 3u,15u,15u, 8u, 8u, 6u, 6u, 6u, 5u, 3u, 3u,
+     3u, 3u, 8u,15u, 3u, 3u, 6u,10u, 5u, 8u, 8u, 6u, 8u, 5u,15u,15u,
+     8u,15u, 3u, 5u, 6u,10u, 8u,15u,15u, 3u,15u, 5u,15u,15u,15u,15u,
+     3u,15u, 5u, 5u, 5u, 8u, 5u,10u, 5u,10u, 8u,13u,15u,12u, 3u, 3u
+);
+
+const uint BC7_ANCHOR3_2[64] = uint[64](
+    15u, 8u, 8u, 3u,15u,15u, 3u, 8u,15u,15u,15u,15u,15u,15u,15u, 8u,
+    15u, 8u,15u, 3u,15u, 8u,15u, 8u, 3u,15u, 6u,10u,15u,15u,10u, 8u,
+    15u, 3u,15u,10u,10u, 8u, 9u,10u, 6u,15u, 8u,15u, 3u, 6u, 6u, 8u,
+    15u, 3u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u, 3u,15u,15u, 8u
+);
+
+const uint BC7_W2[4]  = uint[4](0u, 21u, 43u, 64u);
+const uint BC7_W3[8]  = uint[8](0u, 9u, 18u, 27u, 37u, 46u, 55u, 64u);
+const uint BC7_W4[16] = uint[16](0u, 4u, 9u, 13u, 17u, 21u, 26u, 30u, 34u, 38u, 43u, 47u, 51u, 55u, 60u, 64u);
+
+uint readBits128(uvec4 b, inout uint pos, uint count) {
+    if (count == 0u) return 0u;
+    uint w = pos >> 5u;
+    uint bit = pos & 31u;
+    uint mask = (count == 32u) ? 0xFFFFFFFFu : ((1u << count) - 1u);
+    uint val = (b[w] >> bit);
+    if (bit + count > 32u) {
+        val |= b[w + 1u] << (32u - bit);
+    }
+    pos += count;
+    return val & mask;
+}
+
+uint bc7Unquant(uint v, uint bits) {
+    return (v << (8u - bits)) | (v >> (2u * bits - 8u));
+}
+
+uint bc7Interp(uint e0, uint e1, uint w) {
+    return ((64u - w) * e0 + w * e1 + 32u) >> 6u;
+}
+
+vec4 decodeBC7Block(uvec4 b, uint pixelIdx) {
+    uint lo = b.x;
+    if ((lo & 0xFFu) == 0u) {
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    }
+    uint mode = findLSB(lo & 0xFFu);
+    uint pos = mode + 1u;
+
+    uint numSubsets = 1u;
+    uint partBits = 0u;
+    uint rotBits = 0u;
+    uint idxModeBits = 0u;
+    uint colorBits = 0u;
+    uint alphaBits = 0u;
+    uint pbitMode = 0u; // 0=none, 1=unique per endpoint, 2=shared per subset
+    uint idxBits = 0u;
+    uint idx2Bits = 0u;
+
+    if (mode == 0u)      { numSubsets = 3u; partBits = 4u; colorBits = 4u; pbitMode = 1u; idxBits = 3u; }
+    else if (mode == 1u) { numSubsets = 2u; partBits = 6u; colorBits = 6u; pbitMode = 2u; idxBits = 3u; }
+    else if (mode == 2u) { numSubsets = 3u; partBits = 6u; colorBits = 5u; pbitMode = 0u; idxBits = 2u; }
+    else if (mode == 3u) { numSubsets = 2u; partBits = 6u; colorBits = 7u; pbitMode = 1u; idxBits = 2u; }
+    else if (mode == 4u) { numSubsets = 1u; rotBits = 2u; idxModeBits = 1u; colorBits = 5u; alphaBits = 6u; idxBits = 2u; idx2Bits = 3u; }
+    else if (mode == 5u) { numSubsets = 1u; rotBits = 2u; colorBits = 7u; alphaBits = 8u; idxBits = 2u; idx2Bits = 2u; }
+    else if (mode == 6u) { numSubsets = 1u; colorBits = 7u; alphaBits = 7u; pbitMode = 1u; idxBits = 4u; }
+    else                 { numSubsets = 2u; partBits = 6u; colorBits = 5u; alphaBits = 5u; pbitMode = 1u; idxBits = 2u; }
+
+    uint partId = readBits128(b, pos, partBits);
+    uint rot = readBits128(b, pos, rotBits);
+    uint idxMode = readBits128(b, pos, idxModeBits);
+
+    uint numEndpoints = numSubsets * 2u;
+    uint epR[6], epG[6], epB[6], epA[6];
+    for (uint i = 0u; i < numEndpoints; ++i) epR[i] = readBits128(b, pos, colorBits);
+    for (uint i = 0u; i < numEndpoints; ++i) epG[i] = readBits128(b, pos, colorBits);
+    for (uint i = 0u; i < numEndpoints; ++i) epB[i] = readBits128(b, pos, colorBits);
+    for (uint i = 0u; i < numEndpoints; ++i) epA[i] = (alphaBits > 0u) ? readBits128(b, pos, alphaBits) : 255u;
+
+    uint effC = colorBits;
+    uint effA = alphaBits;
+    if (pbitMode == 1u) {
+        effC += 1u;
+        if (alphaBits > 0u) effA += 1u;
+        for (uint i = 0u; i < numEndpoints; ++i) {
+            uint pb = readBits128(b, pos, 1u);
+            epR[i] = (epR[i] << 1u) | pb;
+            epG[i] = (epG[i] << 1u) | pb;
+            epB[i] = (epB[i] << 1u) | pb;
+            if (alphaBits > 0u) epA[i] = (epA[i] << 1u) | pb;
+        }
+    } else if (pbitMode == 2u) {
+        effC += 1u;
+        for (uint s = 0u; s < numSubsets; ++s) {
+            uint pb = readBits128(b, pos, 1u);
+            epR[s * 2u]      = (epR[s * 2u] << 1u) | pb;
+            epG[s * 2u]      = (epG[s * 2u] << 1u) | pb;
+            epB[s * 2u]      = (epB[s * 2u] << 1u) | pb;
+            epR[s * 2u + 1u] = (epR[s * 2u + 1u] << 1u) | pb;
+            epG[s * 2u + 1u] = (epG[s * 2u + 1u] << 1u) | pb;
+            epB[s * 2u + 1u] = (epB[s * 2u + 1u] << 1u) | pb;
+        }
+    }
+
+    uint subset = 0u;
+    uint a1 = 99u;
+    uint a2 = 99u;
+    if (numSubsets == 2u) {
+        subset = (BC7_PART2[partId] >> pixelIdx) & 1u;
+        a1 = BC7_ANCHOR2[partId];
+    } else if (numSubsets == 3u) {
+        subset = (BC7_PART3[partId] >> (pixelIdx * 2u)) & 3u;
+        a1 = BC7_ANCHOR3_1[partId];
+        a2 = BC7_ANCHOR3_2[partId];
+    }
+
+    // Compute bit offset to pixelIdx inside primary index stream (anchor indices have 1 fewer bit)
+    uint idx1Start = pos;
+    uint bitOff1 = 0u;
+    for (uint i = 0u; i < pixelIdx; ++i) {
+        bool isAnchor = (i == 0u) || (i == a1) || (i == a2);
+        bitOff1 += isAnchor ? (idxBits - 1u) : idxBits;
+    }
+    bool curAnchor = (pixelIdx == 0u) || (pixelIdx == a1) || (pixelIdx == a2);
+    uint curBits1 = curAnchor ? (idxBits - 1u) : idxBits;
+    uint p1 = idx1Start + bitOff1;
+    uint index1 = readBits128(b, p1, curBits1);
+
+    uint index2 = index1;
+    if (idx2Bits > 0u) {
+        uint idx1Total = 16u * idxBits - 1u; // numSubsets == 1 -> only anchor 0
+        uint idx2Start = idx1Start + idx1Total;
+        uint bitOff2 = (pixelIdx == 0u) ? 0u : (pixelIdx * idx2Bits - 1u);
+        uint curBits2 = (pixelIdx == 0u) ? (idx2Bits - 1u) : idx2Bits;
+        uint p2 = idx2Start + bitOff2;
+        index2 = readBits128(b, p2, curBits2);
+    }
+
+    uint cIdx = index1;
+    uint aIdx = index1;
+    uint cBits = idxBits;
+    uint aBits = idxBits;
+    if (idx2Bits > 0u) {
+        if (idxMode == 0u) {
+            cIdx = index1; cBits = idxBits;
+            aIdx = index2; aBits = idx2Bits;
+        } else {
+            cIdx = index2; cBits = idx2Bits;
+            aIdx = index1; aBits = idxBits;
+        }
+    }
+
+    uint wc = (cBits == 2u) ? BC7_W2[cIdx] : ((cBits == 3u) ? BC7_W3[cIdx] : BC7_W4[cIdx]);
+    uint wa = (aBits == 2u) ? BC7_W2[aIdx] : ((aBits == 3u) ? BC7_W3[aIdx] : BC7_W4[aIdx]);
+
+    uint e0 = subset * 2u;
+    uint e1 = e0 + 1u;
+    uint r = bc7Interp(bc7Unquant(epR[e0], effC), bc7Unquant(epR[e1], effC), wc);
+    uint g = bc7Interp(bc7Unquant(epG[e0], effC), bc7Unquant(epG[e1], effC), wc);
+    uint bl = bc7Interp(bc7Unquant(epB[e0], effC), bc7Unquant(epB[e1], effC), wc);
+    uint a = (alphaBits > 0u) ? bc7Interp(bc7Unquant(epA[e0], effA), bc7Unquant(epA[e1], effA), wa) : 255u;
+
+    if (rot == 1u)      { uint t = a; a = r;  r = t; }
+    else if (rot == 2u) { uint t = a; a = g;  g = t; }
+    else if (rot == 3u) { uint t = a; a = bl; bl = t; }
+
+    return vec4(float(r), float(g), float(bl), float(a)) / 255.0;
+}
+
+vec4 decodeAt(uvec2 srcCoord) {
+    uint bx = srcCoord.x >> 2u;
+    uint by = srcCoord.y >> 2u;
+    uint blockIdx = by * pc.rowBlocks + bx;
+    uint pixelIdx = ((srcCoord.y & 3u) << 2u) | (srcCoord.x & 3u);
+
+    if (pc.mode == 0u) {
+        // BC1: 2 uints per block
+        uint base = pc.srcWordOffset + blockIdx * 2u;
+        return decodeColorBlock(srcBuf.words[base], srcBuf.words[base + 1u], pixelIdx, true);
+    } else if (pc.mode == 1u) {
+        // BC3: 4 uints per block (2 alpha + 2 color)
+        uint base = pc.srcWordOffset + blockIdx * 4u;
+        float a = decodeAlphaEndpoint(srcBuf.words[base], srcBuf.words[base + 1u], pixelIdx);
+        vec4 c = decodeColorBlock(srcBuf.words[base + 2u], srcBuf.words[base + 3u], pixelIdx, false);
+        return vec4(c.rgb, a);
+    } else if (pc.mode == 2u) {
+        // BC4: 2 uints per block
+        uint base = pc.srcWordOffset + blockIdx * 2u;
+        float r = decodeAlphaEndpoint(srcBuf.words[base], srcBuf.words[base + 1u], pixelIdx);
+        return vec4(r, 0.0, 0.0, 1.0);
+    } else if (pc.mode == 3u) {
+        // BC5: 4 uints per block (R + G)
+        uint base = pc.srcWordOffset + blockIdx * 4u;
+        float r = decodeAlphaEndpoint(srcBuf.words[base], srcBuf.words[base + 1u], pixelIdx);
+        float g = decodeAlphaEndpoint(srcBuf.words[base + 2u], srcBuf.words[base + 3u], pixelIdx);
+        return vec4(r, g, 0.0, 1.0);
+    } else if (pc.mode == 4u) {
+        // BC7: 4 uints per block
+        uint base = pc.srcWordOffset + blockIdx * 4u;
+        uvec4 blk = uvec4(srcBuf.words[base], srcBuf.words[base + 1u], srcBuf.words[base + 2u], srcBuf.words[base + 3u]);
+        return decodeBC7Block(blk, pixelIdx);
+    } else {
+        // BC2: 4 uints per block (explicit 4-bit alpha + 2 color)
+        uint base = pc.srcWordOffset + blockIdx * 4u;
+        uint aw = (pixelIdx < 8u) ? srcBuf.words[base] : srcBuf.words[base + 1u];
+        uint a4 = (aw >> ((pixelIdx & 7u) * 4u)) & 0xFu;
+        vec4 c = decodeColorBlock(srcBuf.words[base + 2u], srcBuf.words[base + 3u], pixelIdx, false);
+        return vec4(c.rgb, float(a4) / 15.0);
+    }
+}
+
+void main() {
+    uvec2 local = gl_GlobalInvocationID.xy;
+    if (local.x >= pc.copyWidth || local.y >= pc.copyHeight) {
+        return;
+    }
+
+    uvec2 maxCoord = uvec2(max(pc.srcWidth, 1u) - 1u, max(pc.srcHeight, 1u) - 1u);
+    uvec2 baseCoord = min(local << pc.scaleShift, maxCoord);
+    vec4 outColor;
+    if (pc.scaleShift == 0u) {
+        outColor = decodeAt(baseCoord);
+    } else {
+        uint step = 1u << (pc.scaleShift - 1u);
+        uvec2 c00 = baseCoord;
+        uvec2 c10 = min(baseCoord + uvec2(step, 0u), maxCoord);
+        uvec2 c01 = min(baseCoord + uvec2(0u, step), maxCoord);
+        uvec2 c11 = min(baseCoord + uvec2(step, step), maxCoord);
+        outColor = 0.25 * (decodeAt(c00) + decodeAt(c10) + decodeAt(c01) + decodeAt(c11));
+    }
+
+    imageStore(dstImg, ivec2(pc.dstOffsetX + local.x, pc.dstOffsetY + local.y), outColor);
+}

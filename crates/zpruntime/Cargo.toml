@@ -1,0 +1,19 @@
+[package]
+name = "zpruntime"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "zpruntime"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pe_loader = { path = "../pe_loader" }
+rejit_x64 = { path = "../rejit_x64" }
+win32_hle = { path = "../win32_hle" }
+vk_bcn_bridge = { path = "../vk_bcn_bridge" }
+libc = { workspace = true }
+parking_lot = { workspace = true }
+log = { workspace = true }
+vtcache = { path = "../vtcache" }
+sha2 = "0.11"

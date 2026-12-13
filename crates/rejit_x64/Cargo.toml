@@ -1,0 +1,15 @@
+[package]
+name = "rejit_x64"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+pe_loader = { path = "../pe_loader" }
+iced-x86 = { workspace = true }
+cranelift-codegen = { workspace = true }
+cranelift-frontend = { workspace = true }
+target-lexicon = { workspace = true }
+libc = { workspace = true }
+parking_lot = { workspace = true }
+thiserror = { workspace = true }
+log = { workspace = true }

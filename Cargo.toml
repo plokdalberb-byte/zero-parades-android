@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pe_loader",
+    "crates/rejit_x64",
+    "crates/win32_hle",
+    "crates/vk_bcn_bridge",
+    "crates/aot_cli",
+    "crates/zpruntime",
+    "crates/vtcache",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["zero-parades-android"]
+
+[workspace.dependencies]
+object = { version = "0.36", default-features = false, features = ["read_core", "pe", "std"] }
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "instr_info", "intel"] }
+cranelift-codegen = { version = "0.116", default-features = false, features = ["std", "arm64", "x86", "unwind"] }
+cranelift-frontend = "0.116"
+target-lexicon = "0.13"
+libc = "0.2"
+parking_lot = "0.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+rayon = "1.10"
+thiserror = "2.0"
+log = "0.4"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4

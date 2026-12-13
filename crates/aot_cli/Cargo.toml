@@ -1,0 +1,10 @@
+[package]
+name = "aot_cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+pe_loader = { path = "../pe_loader" }
+rejit_x64 = { path = "../rejit_x64" }
+iced-x86 = { workspace = true }
+rayon = { workspace = true }
