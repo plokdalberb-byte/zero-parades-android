@@ -19,14 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-
-Third-Party Notices:
-- `android/vendor/libadrenotools` is licensed under its respective license
-  (see `android/vendor/libadrenotools/LICENSE`).
-- `crates/vtcache/vendor/crn_decomp.h` is derived from Rich Geldreich's public
-  domain / Zlib-licensed Crunch decompressor headers.
-- This project is an unofficial clean-room compatibility runtime and launcher.
-  It does NOT include any copyrighted assets, binaries, or game data from
-  ZERO PARADES: Director's Cut.
