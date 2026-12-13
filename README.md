@@ -52,7 +52,7 @@ Unofficial clean-room **AOT + Lazy JIT x86-64 → AArch64 runtime**, Win32 / FMO
 - [x] Full FMOD audio playback via clean-room WASAPI ring buffer
 - [x] Save / load system (manual, quick, and auto-saves with thumbnail preservation)
 - [x] Adapted touchscreen RPG overlay, Android / XInput gamepads, and keyboard & mouse
-- [x] Built-in launcher with graphics profiles, FPS limiter, resolution scaling, Turnip driver import (Adreno), and system file explorer folder picker (`ACTION_OPEN_DOCUMENT_TREE`)
+- [x] Built-in launcher with graphics profiles, FPS limiter, resolution scaling, Turnip driver import (Adreno), **on-device Turbo world optimizer** (zero external packs), and system file explorer folder picker (`ACTION_OPEN_DOCUMENT_TREE`)
 
 ### Verified Device Performance (`v0.9.1`)
 
@@ -77,7 +77,7 @@ Unofficial clean-room **AOT + Lazy JIT x86-64 → AArch64 runtime**, Win32 / FMO
 | **CPU architecture** | **ARM64-v8a (`aarch64`) only** |
 | **Graphics API** | **Vulkan 1.3** |
 | **RAM** | **8 GB+ recommended** |
-| **Free storage** | **~13–15 GB** (~200 MB APK + ~11.8 GB unpacked PC game files + shader/JIT cache) |
+| **Free storage** | **~15–16 GB** (~100 MB APK + ~11.8 GB unpacked PC game files + ~2.4 GB one-time on-device Turbo cache) |
 | **Controls** | Touchscreen RPG overlay, Gamepad (Android / XInput), Keyboard & Mouse |
 | **Original game files** | **Required** (user-supplied PC copy of *ZERO PARADES: Director's Cut*) |
 
@@ -107,6 +107,7 @@ Unofficial clean-room **AOT + Lazy JIT x86-64 → AArch64 runtime**, Win32 / FMO
 
 ## Launcher 0.9.1 Highlights
 
+- **On-Device Turbo Optimizer:** on first launch in **Turbo** mode (the default Balanced profile), the Rust runtime automatically optimizes and verifies the user's PC scene/animation bundles directly on the phone (~30–60 s one-time, ~2.4 GiB unified cache, zero external packs or ADB required, resumable if interrupted, and clearable in one tap from *Game files*).
 - **System File Explorer OBB/Game Picker:** launches Android's `ACTION_OPEN_DOCUMENT_TREE` with automatic POSIX path resolution (internal storage, `Documents`, SD cards) and parent auto-descent (`ch.zp.port` / `game`), alongside the built-in app/OBB folder browser.
 - **Graphics Profiles & Frame Pacing:** Battery saver / Balanced / Quality / Custom presets, resolution scaling (`360p`–`1080p`), FPS limiter (`24`/`30`/`40`/`45`/`60`/Unlimited), presentation mode (`Auto`/`Mailbox`/`FIFO`), and Vulkan pipeline cache management.
 - **Drivers (Adreno Turnip):** import trusted Mesa ADPKG v1 Turnip `.zip` packages on Adreno GPUs; system driver remains the default on Mali and other GPUs.

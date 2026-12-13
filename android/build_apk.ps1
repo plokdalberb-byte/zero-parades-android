@@ -92,21 +92,6 @@ foreach ($sn in $shaderNames) {
         $packSpecs.Add("store|assets/shaders/$sn.spv|$spvFile")
     }
 }
-$turboTxt = Join-Path $projRoot 'out\turbo\turbo.txt'
-if (Test-Path $turboTxt) {
-    $packSpecs.Add("fast|assets/world/turbo.txt|$turboTxt")
-}
-$world = Join-Path $projRoot 'out\world'
-$worldManifest = Join-Path $world 'manifest.txt'
-if (Test-Path $worldManifest) {
-    $patches = @(Get-Content $worldManifest | ForEach-Object { $_.Split(' ')[1] })
-    foreach ($asset in (@('manifest.txt') + $patches)) {
-        $assetPath = Join-Path $world $asset
-        if (Test-Path $assetPath) {
-            $packSpecs.Add("fast|assets/world/$asset|$assetPath")
-        }
-    }
-}
 $routes = Join-Path $projRoot 'out\tiles.routes'
 if (Test-Path $routes) {
     $packSpecs.Add("deflate|assets/tiles.routes|$routes")

@@ -33,6 +33,7 @@ public class LauncherActivity extends Activity {
     private File directory;
     private int mask, scanGeneration;
     private boolean turboContact, turboCharacters;
+    private long worldCacheBytes;
     private String failure = "", gpu="GPU", api="", driver="", pendingNotice="";
     private JSONObject probe = new JSONObject();
     private Dossier art;
@@ -192,7 +193,7 @@ public class LauncherActivity extends Activity {
     private String unlimited() { return t("Без ограничения","Unlimited"); }
     private String fps() { return gfx.fps == 0 ? unlimited() : gfx.fps+" FPS"; }
     private String world() {
-        return gfx.world==3 && !turbo() ? "Turbo → Performance" : WORLDS[gfx.world];
+        return WORLDS[gfx.world];
     }
     private boolean turbo() { return gfx.characters ? turboCharacters : turboContact; }
     private boolean complete() { return mask == (1 << REQUIRED.length)-1; }
@@ -328,8 +329,8 @@ public class LauncherActivity extends Activity {
         choice(t("Режим вывода","Presentation"),new String[]{t("Авто (как в игре)","Auto (game default)"),"Mailbox","FIFO"},
                 gfx.present,i->{custom=true; gfx.present=i;});
         choice(t("Детализация мира","World"),WORLDS,gfx.world,i->{custom=true; gfx.world=i;});
-        if (gfx.world==3 && !turbo()) note(t("Пакет Turbo недоступен. Будет использован Performance.",
-                "Turbo pack unavailable. Performance will be used."));
+        if (gfx.world==3 && !turbo()) note(t("При первом запуске Turbo оптимизирует файлы мира на устройстве (~30–60 сек, требуется ~3,2 ГБ свободно).",
+                "On first launch, Turbo optimizes world files on-device (~30–60 s, requires ~3.2 GiB free space)."));
         choice(t("Текстуры","Textures"),TEXTURES,gfx.world!=3 && gfx.high?1:0,
                 gfx.world==3?null:i->{custom=true; gfx.high=i==1;});
         choice(t("Тени Turbo","Turbo shadows"),new String[]{t("Контактные","Contact"),t("Персонажи","Characters")},
@@ -496,10 +497,10 @@ public class LauncherActivity extends Activity {
         StringBuilder text=new StringBuilder(directory.toString()).append("\n\n");
         for (int i=0;i<REQUIRED.length;i++)
             text.append(mark((mask & (1<<i))!=0)).append(REQUIRED[i]).append("\n");
-        return text+"\n"+t("Дополнительные файлы","Optional files")+"\n"
+        boolean unifiedTurbo = external != null && new File(external,"world-turbo/verified.txt").isFile();
+        return text+"\n"+t("Оптимизация мира","World optimization")+"\n"
+                +mark(unifiedTurbo)+"Turbo (on-device)"+(worldCacheBytes>0?" · "+size(worldCacheBytes):"")+"\n"
                 +mark(turboContact)+"Turbo · Contact\n"+mark(turboCharacters)+"Turbo · Characters\n"
-                +mark(new File(external,"world-v7/verified.txt").isFile())+"World v7 · verified.txt\n"
-                +mark(new File(external,"world-v8/verified.txt").isFile())+"World v8 · verified.txt\n"
                 +mark(new File(external,"vtcache/tiles.pack").isFile())+"VT · tiles.pack\n"
                 +mark(new File(external,"world-full-v62.bin").isFile() &&
                       new File(external,"world-full-v62.bin.idx").isFile())+"AOT · world-full-v62\n\n"
@@ -687,6 +688,19 @@ public class LauncherActivity extends Activity {
         action(t("Папки приложения / OBB / Автопоиск  ›","App / OBB folders / Auto detect  ›"),this::chooseFolder);
         note(prefs.getString(GameFolders.KEY,"").isEmpty()?t("Автопоиск","Auto detect"):t("Выбрано вручную","Manual selection"));
         action(t("Проверить заново","Rescan files"),this::scan);
+        if (worldCacheBytes > 0) {
+            action(t("Очистить кэш мира (Turbo / Performance)","Clear world cache (Turbo / Performance)")+"   ·   "+size(worldCacheBytes),
+                    ()->confirm(t("Удалить оптимизированный кэш мира? При следующем запуске в режиме Turbo он создастся заново.",
+                            "Remove optimized world cache? It will be rebuilt automatically on next Turbo launch."), ()->{
+                        File ext = getExternalFilesDir(null);
+                        if (ext != null && NativeBridge.isLoaded()) {
+                            String err = NativeBridge.nativeClearWorldCache(ext.getAbsolutePath(), getCacheDir().getAbsolutePath());
+                            if (!err.isEmpty()) toast(err);
+                            else toast(t("Кэш мира очищен","World cache cleared"));
+                        }
+                        scan();
+                    }));
+        }
         if (ready && !complete()) {
             note(t("Скопируйте файлы ПК-версии (~11,8 ГБ без _extras) в папку game, OBB или любую другую папку и выберите её через проводник.",
                     "Copy the PC game files (~11.8 GB without _extras) into the game, OBB, or any local folder and select it in the file explorer.")
@@ -716,7 +730,7 @@ public class LauncherActivity extends Activity {
         // The system can recreate us while the file picker is in front, before the first scan.
         if (!ready) scan();
     }
-    private void failed(Exception e) { post(()-> { finishWork(); error(e); }); }
+    private void failed(Exception e) { post(()-> { getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON); finishWork(); error(e); }); }
     private void working(String title) {
         busy=true;
         message.setVisibility(View.VISIBLE);
@@ -735,9 +749,14 @@ public class LauncherActivity extends Activity {
             File external = getExternalFilesDir(null);
             File dir=GameFolders.choose(gameRoots(),prefs.getString(GameFolders.KEY,""));
             int bits=GameFolders.check(dir);
-            WorldFiles.Source source=n->getAssets().open("world/"+n);
-            boolean contact = WorldFiles.turboReady(source,dir,external,3);
-            boolean characters = WorldFiles.turboReady(source,dir,external,4);
+            boolean contact = false, characters = false;
+            long cacheSz = 0;
+            if (NativeBridge.isLoaded() && external != null) {
+                String g = dir.getAbsolutePath(), f = external.getAbsolutePath(), c = getCacheDir().getAbsolutePath();
+                contact = NativeBridge.nativeCheckWorldReady(g, f, c, 3);
+                characters = NativeBridge.nativeCheckWorldReady(g, f, c, 4);
+                cacheSz = NativeBridge.nativeWorldCacheBytes(f, c);
+            }
             JSONObject result;
             try {
                 if (!NativeBridge.isLoaded()) throw new UnsatisfiedLinkError("libzpdriver.so / libzpruntime.so");
@@ -746,12 +765,15 @@ public class LauncherActivity extends Activity {
                 result=new JSONObject(Collections.singletonMap("error",e.toString()));
             }
             JSONObject hw=result;
+            boolean cReady=contact, chReady=characters;
+            long wBytes=cacheSz;
             post(()->{
                 if (generation!=scanGeneration) return;
                 directory=dir;
                 mask=bits;
-                turboContact=contact;
-                turboCharacters=characters;
+                turboContact=cReady;
+                turboCharacters=chReady;
+                worldCacheBytes=wBytes;
                 probe=hw;
                 gpu=hw.optString("gpu","GPU");
                 driver=hw.optString("driver","—");
@@ -872,15 +894,72 @@ public class LauncherActivity extends Activity {
         intent.putExtra("vt_mode",benchmark ? getIntent().getIntExtra("vt_mode", 2) : 2);
         intent.putExtra("stream_flags",getIntent().getIntExtra("stream_flags",9 | 2 | 32 | 64 | 128));
         intent.putExtra("world_mode",gfx.mode());
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         io.submit(()->{
             try {
                 Files.createDirectories(saveDir.toPath());
                 intent.putExtra("aot_path",seedBundledAot());
+                int mode = gfx.mode();
+                File ext = getExternalFilesDir(null);
+                if (mode >= 1 && ext != null && NativeBridge.isLoaded()) {
+                    String g = directory.getAbsolutePath();
+                    String f = ext.getAbsolutePath();
+                    String c = getCacheDir().getAbsolutePath();
+                    if (!NativeBridge.nativeCheckWorldReady(g, f, c, mode)) {
+                        final boolean[] polling = {true};
+                        final Handler pollHandler = new Handler(Looper.getMainLooper());
+                        final Runnable pollTask = new Runnable() {
+                            @Override public void run() {
+                                if (!polling[0] || isFinishing() || isDestroyed()) return;
+                                String raw = NativeBridge.nativeGetPrepareProgress();
+                                int sep = raw.indexOf('|');
+                                int pct = 0;
+                                String lbl = raw;
+                                if (sep > 0) {
+                                    try { pct = Integer.parseInt(raw.substring(0, sep)); } catch (Exception ignored) {}
+                                    lbl = raw.substring(sep + 1);
+                                }
+                                progress.setIndeterminate(pct <= 0);
+                                if (pct > 0) progress.setProgress(pct);
+                                if (!lbl.isEmpty()) {
+                                    message.setVisibility(View.VISIBLE);
+                                    message.setText(t("Оптимизация (1 раз): ","Optimizing (one-time): ") + lbl + " · " + pct + "%");
+                                }
+                                pollHandler.postDelayed(this, 200);
+                            }
+                        };
+                        pollHandler.post(pollTask);
+                        String err;
+                        try {
+                            err = NativeBridge.nativePrepareWorld(g, f, c, mode);
+                        } finally {
+                            polling[0] = false;
+                            pollHandler.removeCallbacks(pollTask);
+                        }
+                        if (err != null && !err.isEmpty()) {
+                            android.util.Log.w("ZeroParadesPort", "[turbo-builder] mode=" + mode + " failed: " + err);
+                            String fallbackErr = err;
+                            if (mode >= 3) {
+                                mode = 2;
+                                if (!NativeBridge.nativeCheckWorldReady(g, f, c, 2)) {
+                                    String err2 = NativeBridge.nativePrepareWorld(g, f, c, 2);
+                                    if (err2 != null && !err2.isEmpty()) mode = 0;
+                                }
+                            } else {
+                                mode = 0;
+                            }
+                            int finalMode = mode;
+                            post(() -> toast(t("Переход на режим ","Falling back to ") + WORLDS[Math.min(finalMode, 3)] + ": " + fallbackErr));
+                        }
+                    }
+                    intent.putExtra("world_mode", mode);
+                }
                 post(()-> {prepared=intent; if(resumed) enterGame();});
             } catch (Exception e) { failed(e); }
         });
     }
     private void enterGame() {
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         Intent launch=prepared;
         prepared=null;
         busy=false;

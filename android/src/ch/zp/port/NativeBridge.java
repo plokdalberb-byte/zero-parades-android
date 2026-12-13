@@ -23,6 +23,11 @@ public final class NativeBridge {
     static native long nativeOpenDriver(String hooks,String dir,String library);
     static native String nativeActiveDriver();
     static native String nativePresentMode();
+    public static native boolean nativeCheckWorldReady(String gameDir, String filesDir, String cacheDir, int mode);
+    public static native String nativePrepareWorld(String gameDir, String filesDir, String cacheDir, int mode);
+    public static native String nativeGetPrepareProgress();
+    public static native String nativeClearWorldCache(String filesDir, String cacheDir);
+    public static native long nativeWorldCacheBytes(String filesDir, String cacheDir);
     public static native void nativeTrimTextures(int level);
     public static native String nativeInit(
             String gameDir,

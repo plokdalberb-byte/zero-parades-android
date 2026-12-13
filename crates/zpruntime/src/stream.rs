@@ -53,6 +53,7 @@ pub struct Stream {
     pub adaptive: Arc<adaptive::Adaptive>,
     camera: AtomicU64,
     pub mode: u32,
+    pub turbo_runtime: bool,
     profile: bool,
     pub(super) base: u64,
     low: bool,
@@ -65,24 +66,26 @@ impl Stream {
         profile: bool,
         low: bool,
         mode: u32,
+        turbo_runtime: bool,
     ) -> Self {
         let base = verified_base(modules);
+        let active_turbo = base != 0 && (mode >= 3 || turbo_runtime);
         if base != 0 {
             if profile {
                 for r in METHODS {
                     jit.exclude_from_l1(base + r)
                 }
             }
-            if mode != 0 {
+            if mode != 0 || active_turbo {
                 for r in [QUALITY_CHANGED, SHADOW_MAP, SHADOW_KEYWORD] {
                     jit.exclude_from_l1(base + r)
                 }
-                if mode >= 3 {
+                if active_turbo {
                     for addr in adaptive::TARGETS.into_iter().chain([crowd::ACTIVE,0xfb3500,0xfb2e80,0xfb30f0,0xad3d70]) {
                         jit.exclude_from_l1(base + addr);
                     }
                 }
-                if mode >= 2 {
+                if mode >= 2 || active_turbo {
                     jit.exclude_from_l1(base + WORLD_PRE_RENDER)
                 }
             }
@@ -91,6 +94,7 @@ impl Stream {
             base,
             low,
             mode: if base != 0 { mode } else { 0 },
+            turbo_runtime: active_turbo,
             profile: profile && base != 0,
             adaptive: Default::default(),
             camera: AtomicU64::new(0),
@@ -150,7 +154,7 @@ impl Stream {
     }
     #[inline]
     pub fn start(&self, ip: u64, ctx: &mut GuestContext) -> Option<adaptive::Action> {
-        if self.mode >= 3 {
+        if self.turbo_runtime {
             self.adaptive.before(self.base, ip, ctx)
         } else {
             None

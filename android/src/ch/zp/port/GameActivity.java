@@ -239,26 +239,46 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
                         java.nio.file.StandardCopyOption.REPLACE_EXISTING);
                 } catch (java.io.IOException ignored) {}
                 int mode = getIntent().getIntExtra("world_mode", 0);
-                if (mode == 3 || mode == 4) {
-                    if (!WorldFiles.turboReady(name -> getAssets().open("world/" + name),
-                            new java.io.File(gameDir), getExternalFilesDir(null), mode)) {
-                        mode = 2;
-                        runOnUiThread(() -> android.widget.Toast.makeText(this,
-                                "Turbo pack unavailable · Performance", android.widget.Toast.LENGTH_LONG).show());
+                java.io.File extFiles = getExternalFilesDir(null);
+                if (mode >= 1 && mode <= 4 && extFiles != null && gameDir != null && cacheDir != null && NativeBridge.isLoaded()) {
+                    String extPath = extFiles.getAbsolutePath();
+                    if (!NativeBridge.nativeCheckWorldReady(gameDir, extPath, cacheDir, mode)) {
+                        final boolean[] polling = {true};
+                        final Runnable pollHud = new Runnable() {
+                            @Override public void run() {
+                                if (!polling[0]) return;
+                                String raw = NativeBridge.nativeGetPrepareProgress();
+                                int sep = raw.indexOf('|');
+                                String txt = sep > 0 ? raw.substring(sep + 1) + " (" + raw.substring(0, sep) + "%)" : raw;
+                                if (!txt.isEmpty()) hudView.setText("Optimizing: " + txt);
+                                uiHandler.postDelayed(this, 250);
+                            }
+                        };
+                        uiHandler.post(pollHud);
+                        String err;
+                        try {
+                            err = NativeBridge.nativePrepareWorld(gameDir, extPath, cacheDir, mode);
+                        } finally {
+                            polling[0] = false;
+                            uiHandler.removeCallbacks(pollHud);
+                        }
+                        if (err != null && !err.isEmpty()) {
+                            android.util.Log.w("ZeroParades", "World prepare fallback: " + err);
+                            if (mode >= 3) {
+                                mode = 2;
+                                if (!NativeBridge.nativeCheckWorldReady(gameDir, extPath, cacheDir, 2)) {
+                                    String err2 = NativeBridge.nativePrepareWorld(gameDir, extPath, cacheDir, 2);
+                                    if (err2 != null && !err2.isEmpty()) mode = 0;
+                                }
+                            } else {
+                                mode = 0;
+                            }
+                            String msg = err;
+                            runOnUiThread(() -> android.widget.Toast.makeText(this,
+                                    "World fallback · " + msg, android.widget.Toast.LENGTH_LONG).show());
+                        }
                     }
-                }
-                if (mode == 1 || mode == 2) {
-                    try {
-                        WorldFiles.prepare(name -> getAssets().open("world/" + name),
-                                new java.io.File(gameDir), getCacheDir(), mode,
-                                text -> runOnUiThread(() -> hudView.setText(text)));
-                    } catch (Exception e) {
-                        mode = 0;
-                        android.util.Log.w("ZeroParades", "Using Original world", e);
-                        runOnUiThread(() -> android.widget.Toast.makeText(this,
-                                "Using Original · " + e.getMessage(), android.widget.Toast.LENGTH_LONG).show());
-                    }
-                } else if (mode != 3 && mode != 4) mode = 0;
+                } else if (mode < 0 || mode > 4) mode = 0;
                 turboMode = mode;
                 try {
                 long handle = DriverStore.open(this);

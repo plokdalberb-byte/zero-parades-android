@@ -225,6 +225,117 @@ impl VirtualFs {
         ok
     }
 
+    /// Mounts the unified on-device `world-turbo/` directory (zero duplicate scene copies:
+    /// 6 small v6 bundles + 10 pure v7 anim bundles + 4 fused v6->v7->v8 scenes + optional FELD).
+    /// Returns `(mounted_v6, mounted_v7, mounted_v8)`.
+    pub fn mount_turbo_unified(&mut self, root: &Path, mode: u32) -> (bool, bool, bool) {
+        let choice = match mode {
+            3 => "contact",
+            4 => "characters",
+            _ => return (false, false, false),
+        };
+        if fs::read_to_string(root.join("verified.txt")).as_deref().ok()
+            != Some("ZPTURBO-UNIFIED-V8-1\n")
+        {
+            return (false, false, false);
+        }
+        let aa = self
+            .game_dir
+            .join("ZeroParades_Data/StreamingAssets/aa/StandaloneWindows64");
+        let w8_manifest = include_str!("world8.txt");
+        let scene_names: Vec<&str> = w8_manifest
+            .lines()
+            .filter_map(|l| l.split_whitespace().next())
+            .collect();
+        if scene_names.len() != 4 {
+            return (false, false, false);
+        }
+
+        let mut next = HashMap::new();
+
+        // 1. 6 small v6 bundles (5 base + 1 shadow choice)
+        for row in include_str!("turbo.txt").lines() {
+            let v: Vec<_> = row.split_whitespace().collect();
+            if v.len() != 6 || (v[0] != "base" && v[0] != choice) {
+                continue;
+            }
+            if scene_names.contains(&v[1]) {
+                continue;
+            }
+            let (Ok(orig_sz), Ok(out_sz)) = (v[2].parse::<u64>(), v[4].parse::<u64>()) else {
+                return (false, false, false);
+            };
+            let path = root.join(v[0]).join(v[1]);
+            if aa.join(v[1]).metadata().ok().map(|m| m.len()) != Some(orig_sz)
+                || path.metadata().ok().map(|m| m.len()) != Some(out_sz)
+                || fs::read_to_string(path.with_extension("bundle.ok"))
+                    .ok()
+                    .as_deref()
+                    .map(str::trim)
+                    != Some(v[5])
+            {
+                return (false, false, false);
+            }
+            next.insert(v[1].to_owned(), path);
+        }
+
+        // 2. 10 pure v7 animation bundles
+        for row in include_str!("world7.txt").lines() {
+            let v: Vec<_> = row.split_whitespace().collect();
+            if v.len() != 6 {
+                return (false, false, false);
+            }
+            if scene_names.contains(&v[0]) {
+                continue;
+            }
+            let (Ok(orig_sz), Ok(out_sz)) = (v[1].parse::<u64>(), v[3].parse::<u64>()) else {
+                return (false, false, false);
+            };
+            let path = root.join("anim").join(v[0]);
+            if aa.join(v[0]).metadata().ok().map(|m| m.len()) != Some(orig_sz)
+                || path.metadata().ok().map(|m| m.len()) != Some(out_sz)
+                || fs::read_to_string(path.with_extension("bundle.ok"))
+                    .ok()
+                    .as_deref()
+                    .map(str::trim)
+                    != Some(v[4])
+            {
+                return (false, false, false);
+            }
+            next.insert(v[0].to_owned(), path);
+        }
+
+        // 3. 4 final fused v6->v7->v8 uncompressed scene bundles
+        for row in w8_manifest.lines() {
+            let v: Vec<_> = row.split_whitespace().collect();
+            if v.len() != 4 {
+                return (false, false, false);
+            }
+            let Ok(out_sz) = v[2].parse::<u64>() else {
+                return (false, false, false);
+            };
+            let path = root.join("scenes").join(v[0]);
+            if path.metadata().ok().map(|m| m.len()) != Some(out_sz)
+                || fs::read_to_string(path.with_extension("bundle.ok"))
+                    .ok()
+                    .as_deref()
+                    .map(str::trim)
+                    != Some(v[3])
+            {
+                return (false, false, false);
+            }
+            next.insert(v[0].to_owned(), path);
+        }
+
+        if next.len() != 20 {
+            return (false, false, false);
+        }
+        self.world = next;
+        // 4. Optional uncompressed extras (FELD bark bundle)
+        self.mount_optional_extras(&root.join("extras"), include_str!("world8_extras.txt"));
+        (true, true, true)
+    }
+
     /// Mounts optional verified uncompressed AssetBundles (such as the FELD bark bundle) from
     /// `root` when present and verified against `manifest`, without ever failing the parent overlay.
     fn mount_optional_extras(&mut self, root: &Path, manifest: &str) -> usize {
@@ -1152,5 +1263,19 @@ fn autosave_png_preserves_existing_preview_on_tiny_write() {
     assert_eq!(vfs.write_file(h3, &newer_png).unwrap(), 3000);
     assert!(vfs.close_handle(h3));
     assert_eq!(fs::read(&host_png).unwrap(), newer_png);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn turbo_unified_mount_rejects_incomplete_or_bad_receipt() {
+    let root = std::env::temp_dir().join(format!("zp-turbo-uni-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let mut vfs = VirtualFs::new(root.clone(), root.clone(), root.clone());
+    assert_eq!(vfs.mount_turbo_unified(&root, 3), (false, false, false));
+    fs::write(root.join("verified.txt"), "ZPTURBO-UNIFIED-V8-1\n").unwrap();
+    // Missing bundles -> all-or-nothing reject, self.world stays empty.
+    assert_eq!(vfs.mount_turbo_unified(&root, 3), (false, false, false));
+    assert!(vfs.world.is_empty());
     let _ = fs::remove_dir_all(&root);
 }

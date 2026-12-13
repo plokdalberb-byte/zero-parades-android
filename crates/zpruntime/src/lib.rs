@@ -11,6 +11,7 @@ mod disk;
 mod watch;
 mod district;
 mod crowd;
+pub mod turbo_builder;
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -445,7 +446,7 @@ impl HostDelegate for ZeroParadesDelegate {
                     let win32 = self.state.win32.clone();
                     let _ = mods.bind_imports(|dll, sym| Some(win32.resolve_or_register(dll, sym)));
                     let m = &mods.modules[idx];
-                    if self.state.world.mode>=3 {self.state.world.adaptive.watch.bind(m,&self.state.jit);}
+                    if self.state.world.turbo_runtime {self.state.world.adaptive.watch.bind(m,&self.state.jit);}
                     let base = m.loaded_base;
                     let entry = if m.parsed.is_dll && m.parsed.entry_point_rva != 0 {
                         Some(m.entry_va())
@@ -916,16 +917,17 @@ fn execute_guest_call_until(
     stop_rsp: u64,
 ) -> u64 {
     let relative=entry_rip.wrapping_sub(rt.world.base);
-    let _scope=if rt.world.mode>=3 {district::Scope::enter(relative,ctx.regs[2] as u8!=0)}else{None};
-    if rt.world.mode>=3 && matches!(relative,crowd::ACTIVE|crowd::PRE_RENDER|0x40ae9b0){
+    let turbo_rt = rt.world.turbo_runtime;
+    let _scope=if turbo_rt {district::Scope::enter(relative,ctx.regs[2] as u8!=0)}else{None};
+    if turbo_rt && matches!(relative,crowd::ACTIVE|crowd::PRE_RENDER|0x40ae9b0){
         rt.crowd.update(rt,ctx,relative);
     }
-    let active_caller = if rt.world.mode >= 3 && relative == crowd::ACTIVE {
+    let active_caller = if turbo_rt && relative == crowd::ACTIVE {
         guest_return_addr(ctx)
     } else {
         0
     };
-    let nested=if rt.world.mode>=3 && matches!(relative,crowd::ACTIVE|0xfb3500|0xfb2e80|0xfb30f0|0xad41b0|0xad3a20|0xad3d70|0xad5060|0xad4fa0){
+    let nested=if turbo_rt && matches!(relative,crowd::ACTIVE|0xfb3500|0xfb2e80|0xfb30f0|0xad41b0|0xad3a20|0xad3d70|0xad5060|0xad4fa0){
         Some(std::time::Instant::now())
     }else{None};
     let action=rt.world.start(entry_rip,ctx);
@@ -939,7 +941,7 @@ fn execute_guest_call_until(
         return execute_guest_loop(rt,ctx,ret,stop_rsp,false)
     }
     let sample=rt.world.begin(entry_rip,ctx);
-    if rt.world.mode >= 3
+    if turbo_rt
         && entry_rip != 0
         && entry_rip == rt.world.adaptive.watch.save_thumb_addr()
         && rt.world.adaptive.in_world()
@@ -977,7 +979,7 @@ fn execute_guest_call_until(
             return execute_guest_loop(rt, ctx, ret, stop_rsp, false);
         }
     }
-    let timed=if rt.world.mode>=3 {rt.world.adaptive.watch.begin(entry_rip,matches!(action,Some(adaptive::Action::Finish(_))),ctx)}else{None};
+    let timed=if turbo_rt {rt.world.adaptive.watch.begin(entry_rip,matches!(action,Some(adaptive::Action::Finish(_))),ctx)}else{None};
     let next=execute_guest_loop(rt, ctx, entry_rip, stop_rsp, false);
     if let Some(t)=nested {rt.world.adaptive.measure_guest(relative,t.elapsed().as_micros() as u64,active_caller);}
     if let Some(t)=timed {rt.world.adaptive.watch.end(rt,ctx,t)}
@@ -1086,7 +1088,7 @@ fn execute_guest_loop(rt:&RuntimeState, ctx:&mut GuestContext, entry_rip:u64, st
                 rt.world.adaptive.cold(ns);
             } else {
                 rt.jit_ns.fetch_add(ns, Ordering::Relaxed);
-                if rt.world.mode>=3 { rt.world.adaptive.jit(ns); }
+                if rt.world.turbo_runtime { rt.world.adaptive.jit(ns); }
                 rt.jit_max_ns.fetch_max(ns, Ordering::Relaxed);
             }
             match result {
@@ -1622,17 +1624,39 @@ fn initialize_tuned(
     if add_internal_call != 0 {
         jit.exclude_from_l1(add_internal_call);
     }
+    let files_root = save_dir.parent().unwrap_or(&save_dir);
     let requested = (flags >> 8) & 7;
-    let world_dir = if requested>=3 {
-        save_dir.parent().unwrap_or(&save_dir).join("world-v6")
-    } else {cache_dir.join("world-v5")};
-    let mode = if stream::verified_base(&modules) != 0
-        && win32.vfs.mount_world(&world_dir, requested) { requested } else { 0 };
-    let animations=mode>=3 && flags&32!=0 && win32.vfs.mount_animations(&root7);
-    let scenes=animations && win32.vfs.mount_scenes(&root7.with_file_name("world-v8"));
-    android_log(&format!("[world] requested={requested} active={mode} clips7={animations} scenes8={scenes}"));
-    let world=stream::Stream::bind(&modules,&jit,profile,flags&4!=0,mode);
-    if mode>=3 {for m in &modules.modules {world.adaptive.watch.bind(m,&jit);}}
+    let verified = stream::verified_base(&modules) != 0;
+    let (mode, animations, scenes, unified_used) = if verified && requested >= 3 {
+        let (m, a, s) = win32.vfs.mount_turbo_unified(&files_root.join("world-turbo"), requested);
+        if m {
+            (requested, a && flags & 32 != 0, s && flags & 32 != 0, true)
+        } else {
+            let m_leg = if win32.vfs.mount_world(&files_root.join("world-v6"), requested) {
+                requested
+            } else if win32.vfs.mount_world(&cache_dir.join("world-v5"), 2) {
+                2
+            } else {
+                0
+            };
+            let a_leg = m_leg >= 3 && flags & 32 != 0 && win32.vfs.mount_animations(&root7);
+            let s_leg = a_leg && win32.vfs.mount_scenes(&root7.with_file_name("world-v8"));
+            (m_leg, a_leg, s_leg, false)
+        }
+    } else if verified && (requested == 1 || requested == 2) {
+        let m = if win32.vfs.mount_world(&cache_dir.join("world-v5"), requested) {
+            requested
+        } else {
+            0
+        };
+        (m, false, false, false)
+    } else {
+        (0, false, false, false)
+    };
+    let turbo_runtime = verified && (mode >= 3 || requested >= 2);
+    android_log(&format!("[world] requested={requested} active={mode} turbo_rt={turbo_runtime} unified={unified_used} clips7={animations} scenes8={scenes}"));
+    let world=stream::Stream::bind(&modules,&jit,profile,flags&4!=0,mode,turbo_runtime);
+    if world.turbo_runtime {for m in &modules.modules {world.adaptive.watch.bind(m,&jit);}}
     if animations {
         let w=world.adaptive.clone();
         win32.vfs.on_bundle=Some(Arc::new(move|id,off,n,ns|{
@@ -1675,7 +1699,7 @@ fn initialize_tuned(
         if aot_path.is_file() {
             match ModuleIndex::open(aot_path, &jit.arch_name()) {
                 Ok(index) => {
-                    if mode >= 3 && flags & 128 != 0 {
+                    if world.turbo_runtime && flags & 128 != 0 {
                         lazy_aot = disk::LazyAot::open(aot_path, &aot_hot_path, disk_cache_sig);
                     }
                     for mod_bundle in index {
@@ -1753,7 +1777,7 @@ fn initialize_tuned(
 
     }
     if let Some(p) = &mut aot_profile {p.flush();}
-    let world_code=if world.mode>=3 && matches!(target,TargetArch::AArch64Android) {
+    let world_code=if world.turbo_runtime && matches!(target,TargetArch::AArch64Android) {
         let started=std::time::Instant::now();
         let pack=save_dir.parent().and_then(|p|world_code::WorldCode::open(p,&modules));
         android_log(&format!("[world-code] active={} open_ms={}",pack.is_some(),started.elapsed().as_millis()));
@@ -1851,7 +1875,7 @@ fn initialize_tuned(
         android_log, driver,
     ));
     vk_thunk.configure_perf(fps_limit, profile, present_mode);
-    if world.mode>=3 {let _=vk_thunk.turbo.set(world.adaptive.clone());}
+    if world.turbo_runtime {let _=vk_thunk.turbo.set(world.adaptive.clone());}
     if flags&8!=0 {vk_thunk.enable_cache(pipeline_dir.unwrap_or_else(||cache_dir.clone()),disk_cache_sig);}
 
     let status = format!(
@@ -1865,7 +1889,7 @@ fn initialize_tuned(
     );
     android_log(&status);
 
-    let crowd=if scenes {crowd::Crowd::bind(&modules,world.base)}else{Default::default()};
+    let crowd=if scenes || world.turbo_runtime {crowd::Crowd::bind(&modules,world.base)}else{Default::default()};
     let state = Arc::new(RuntimeState {
         crowd,
         vt,
@@ -1953,7 +1977,7 @@ pub fn start_guest_game(rt: &Arc<RuntimeState>) -> String {
     }
     rt.threads.attach(0);
     rt.crowd.main.store(current_os_tid(),Ordering::Relaxed);
-    if rt.world.mode>=3{watch::start(rt,current_diag_slot());}
+    if rt.world.turbo_runtime{watch::start(rt,current_diag_slot());}
     let (exe_entry, dll_entries) = {
         let mods = rt.modules.lock();
         if mods.modules.is_empty() {
@@ -2002,8 +2026,8 @@ pub fn start_guest_game(rt: &Arc<RuntimeState>) -> String {
                 tick += 1;
                 #[cfg(unix)]
                 if tick%4==0 && !rt_diag.memory_pressure.load(Ordering::Relaxed)
-                    && (rt_diag.world.mode<3 || rt_diag.world.adaptive.idle()) {rt_diag.vk_thunk.flush_cache(None);}
-                if rt_diag.world.mode>=3 {rt_diag.world.adaptive.report(&rt_diag);}
+                    && (!rt_diag.world.turbo_runtime || rt_diag.world.adaptive.idle()) {rt_diag.vk_thunk.flush_cache(None);}
+                if rt_diag.world.turbo_runtime {rt_diag.world.adaptive.report(&rt_diag);}
 
                 if let Some(a) = &rt_diag.lazy_aot {
                     if tick % 4 == 0 {
@@ -2032,7 +2056,7 @@ pub fn start_guest_game(rt: &Arc<RuntimeState>) -> String {
                 if tick % 10 == 0
                     && (rt_diag.memory_pressure.load(Ordering::Relaxed)
                         || rt_diag.world.adaptive.watch.swap_kib.load(Ordering::Relaxed) > 256 * 1024)
-                    && (rt_diag.world.mode < 3 || rt_diag.world.adaptive.idle())
+                    && (!rt_diag.world.turbo_runtime || rt_diag.world.adaptive.idle())
                 {
                     scudo_purge();
                 }
@@ -2057,7 +2081,7 @@ pub fn start_guest_game(rt: &Arc<RuntimeState>) -> String {
                     }
                 }
 
-                if tick % 4 == 0 && rt_diag.world.mode>=3 {
+                if tick % 4 == 0 && rt_diag.world.turbo_runtime {
                     if let Some(p)=&rt_diag.world_code {
                         let counts=p.stats.each_ref().map(|n|n.swap(0,Ordering::Relaxed));
                         android_log(&format!("[world-code] hits us max rejected {counts:?}"));
@@ -2127,7 +2151,7 @@ pub fn start_guest_game(rt: &Arc<RuntimeState>) -> String {
                 // Lightweight lock-free memory heartbeat every 30s (even while walking) so we can see
                 // RSS/Swap/Vulkan/Win32 allocation growth without touching /proc/self/smaps.
                 if tick % 10 == 0
-                    && rt_diag.world.mode >= 3
+                    && rt_diag.world.turbo_runtime
                     && rt_diag.world.adaptive.in_world()
                 {
                     let w = &rt_diag.world.adaptive.watch;
@@ -2150,7 +2174,7 @@ pub fn start_guest_game(rt: &Arc<RuntimeState>) -> String {
                 // Only parse /proc/self/smaps while standing still (idle) and at most once every 2 minutes:
                 // walking all VMA PTEs holds kernel mmap_read_lock for ~150-200ms and causes preempt spikes if run mid-walk.
                 if tick.saturating_sub(last_smaps_tick) >= 40
-                    && rt_diag.world.mode >= 3
+                    && rt_diag.world.turbo_runtime
                     && rt_diag.world.adaptive.in_world()
                     && rt_diag.world.adaptive.idle()
                 {
@@ -2233,7 +2257,7 @@ pub fn start_guest_game(rt: &Arc<RuntimeState>) -> String {
     }
 
     #[cfg(unix)]
-    if rt.world.mode>=3 {rt.vk_thunk.flush_cache(None);}
+    if rt.world.turbo_runtime {rt.vk_thunk.flush_cache(None);}
     if let Some(a) = &rt.lazy_aot { a.flush(&rt.aot_hot_path); }
     if let Some(d)=&rt.disk {d.flush(&rt.disk_cache_path);}
     let summary = format!(
@@ -2364,12 +2388,12 @@ pub extern "C" fn Java_ch_zp_port_NativeBridge_nativeTrimTextures(_: JniEnv, _: 
         // so HyperOS background hints don't disable crowd deferral, district hysteresis, or vtcache.
         if level >= 10 {
             rt.memory_pressure.store(true, Ordering::Relaxed);
-            if rt.world.mode >= 3 {
+            if rt.world.turbo_runtime {
                 rt.vt.pressure(true);
             } else {
                 rt.vt.trim(level);
             }
-        } else if rt.world.mode < 3 {
+        } else if !rt.world.turbo_runtime {
             rt.vt.trim(level);
         }
     }
@@ -2555,6 +2579,84 @@ pub unsafe extern "C" fn Java_ch_zp_port_NativeBridge_nativePresentMode(
     let mode = rt.as_ref().filter(|r| r.vk_thunk.present_count() >= 5)
         .map_or("", |r| r.vk_thunk.active_mode());
     rust_to_jstring(env, mode)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_ch_zp_port_NativeBridge_nativeCheckWorldReady(
+    env: JniEnv,
+    _cls: *mut c_void,
+    game_dir_j: *mut c_void,
+    files_dir_j: *mut c_void,
+    cache_dir_j: *mut c_void,
+    mode: i32,
+) -> u8 {
+    let game = PathBuf::from(jstring_to_rust(env, game_dir_j));
+    let files = PathBuf::from(jstring_to_rust(env, files_dir_j));
+    let cache = PathBuf::from(jstring_to_rust(env, cache_dir_j));
+    if turbo_builder::check_world_ready(&game, &files, &cache, mode.max(0) as u32) {
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_ch_zp_port_NativeBridge_nativePrepareWorld(
+    env: JniEnv,
+    _cls: *mut c_void,
+    game_dir_j: *mut c_void,
+    files_dir_j: *mut c_void,
+    cache_dir_j: *mut c_void,
+    mode: i32,
+) -> *mut c_void {
+    let game = PathBuf::from(jstring_to_rust(env, game_dir_j));
+    let files = PathBuf::from(jstring_to_rust(env, files_dir_j));
+    let cache = PathBuf::from(jstring_to_rust(env, cache_dir_j));
+    match turbo_builder::prepare_world_on_device(&game, &files, &cache, mode.max(0) as u32) {
+        Ok(()) => rust_to_jstring(env, ""),
+        Err(e) => {
+            android_log(&format!("[turbo-builder] error: {e}"));
+            rust_to_jstring(env, &e)
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_ch_zp_port_NativeBridge_nativeGetPrepareProgress(
+    env: JniEnv,
+    _cls: *mut c_void,
+) -> *mut c_void {
+    let (pct, label) = turbo_builder::get_prepare_progress();
+    rust_to_jstring(env, &format!("{pct}|{label}"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_ch_zp_port_NativeBridge_nativeClearWorldCache(
+    env: JniEnv,
+    _cls: *mut c_void,
+    files_dir_j: *mut c_void,
+    cache_dir_j: *mut c_void,
+) -> *mut c_void {
+    let files = PathBuf::from(jstring_to_rust(env, files_dir_j));
+    let cache = PathBuf::from(jstring_to_rust(env, cache_dir_j));
+    match turbo_builder::clear_turbo_cache(&files, &cache) {
+        Ok(()) => rust_to_jstring(env, ""),
+        Err(e) => rust_to_jstring(env, &e),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_ch_zp_port_NativeBridge_nativeWorldCacheBytes(
+    env: JniEnv,
+    _cls: *mut c_void,
+    files_dir_j: *mut c_void,
+    cache_dir_j: *mut c_void,
+) -> i64 {
+    let files = PathBuf::from(jstring_to_rust(env, files_dir_j));
+    let cache = PathBuf::from(jstring_to_rust(env, cache_dir_j));
+    let bytes = turbo_builder::dir_size_bytes(&files.join("world-turbo"))
+        .saturating_add(turbo_builder::dir_size_bytes(&cache.join("world-v5")));
+    bytes as i64
 }
 
 #[no_mangle]
